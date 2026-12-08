@@ -90,7 +90,7 @@ async function plan(q, { push = false } = {}) {
   viewCtrl?.abort();
   clearTimeout(viewTimer);
   const id = ++seq;
-  document.body.classList.remove("typing");
+  cancelTyping();
   state.q = q;
   state.edited = false;
   state.pending = false;
@@ -122,13 +122,35 @@ async function plan(q, { push = false } = {}) {
   setView(body.view ?? null);
 }
 
+/** Angles retired by typing alone, kept so they come back if the box returns to the shown question (reviveAngles). */
+let retired = null;
 /**
  * The bar on screen belongs to the previous question: drop it from state and disable its links until the new plan
  * paints, so a click on it can neither cancel this search nor pair the new `q` with the old question's chart.
  */
-function retireAngles() {
+function retireAngles({ undo = false } = {}) {
+  retired = undo && state.angles ? state.angles : null;
   state.angles = null;
   for (const a of document.querySelectorAll("a[data-angle-idx]")) { a.setAttribute("aria-disabled", "true"); a.tabIndex = -1; }
+}
+
+/**
+ * The box is back on the question on screen (typing "aid", then backspacing to "ai") and nothing else ran meanwhile:
+ * the retired bar is live again. A plan, Back or new angles drop the retired bar, so it can never pair with another chart.
+ */
+function reviveAngles() {
+  if (retired && !state.angles && !inflight.plan && normQ(retired.q) === normQ(state.q)) {
+    state.angles = retired;
+    for (const a of document.querySelectorAll('a[data-angle-idx][aria-disabled="true"]')) { a.removeAttribute("aria-disabled"); a.removeAttribute("tabindex"); }
+  }
+  retired = null;
+  return Boolean(state.angles) && normQ(state.angles.q) === normQ(state.q);
+}
+
+/** A pending typed plan is dropped (Back, Enter, an angle switch, a builder edit): its "Enter ↵" hint goes with it. */
+function cancelTyping() {
+  clearTimeout(planTimer);
+  document.body.classList.remove("typing");
 }
 
 /** A new chart (or none): show it and write its resolved spec into the current history entry (a new one if `push`). */
@@ -148,23 +170,28 @@ function setView(view, { push = false } = {}) {
  * Typing a new question cancels the old one at once, not after the debounce: an angle switch, builder edit or plan in
  * flight is dropped (so it can never push an entry for the old question), and the old bar is disabled. An empty box
  * goes home at once; a question of 3 or more characters plans 750 ms after the last key; a shorter one waits for more
- * letters or Enter. Until it plans, "Enter ↵" shows in the box (body.typing).
+ * letters or Enter. Until it plans, "Enter ↵" shows in the box (body.typing). Editing back to the question on screen
+ * before it plans revives its bar and plans nothing.
  */
 els.q.addEventListener("input", () => {
   clearTimeout(planTimer);
   const q = els.q.value;
-  if (normQ(q) !== normQ(state.q)) {
+  const changed = normQ(q) !== normQ(state.q);
+  if (changed) {
     ++seq;
     clearTimeout(viewTimer);
     viewCtrl?.abort();
     planCtrl?.abort();
-    retireAngles();
+    if (state.angles) retireAngles({ undo: true });
   }
-  document.body.classList.toggle("typing", Boolean(q.trim()) && normQ(q) !== normQ(state.q));
+  // Back on the question being shown (or being planned): nothing to plan again.
+  const settled = !changed && (inflight.plan > 0 || reviveAngles());
+  const pending = Boolean(q.trim()) && !settled;
+  document.body.classList.toggle("typing", pending);
   if (!q.trim()) return plan(q);
-  if (q.trim().length >= PLAN_MIN_CHARS) planTimer = setTimeout(() => plan(q), PLAN_DEBOUNCE_MS);
+  if (pending && q.trim().length >= PLAN_MIN_CHARS) planTimer = setTimeout(() => plan(q), PLAN_DEBOUNCE_MS);
 });
-els.q.form.addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(planTimer); plan(els.q.value, { push: true }); });
+els.q.form.addEventListener("submit", (e) => { e.preventDefault(); cancelTyping(); plan(els.q.value, { push: true }); });
 
 // ---------------------------------------------------------------- angles: the switcher bar and the need_more picker
 
@@ -205,7 +232,7 @@ function pickAngle(i, link) {
   const angles = state.angles;
   if (!liveAngle(angles, i, state.q, els.q.value)) return;
   if (i === angles.active && state.view && !state.edited) return;
-  clearTimeout(planTimer);
+  cancelTyping();
   clearTimeout(viewTimer);
   const refocus = link === document.activeElement;
   const focusCell = () => {
@@ -246,7 +273,7 @@ for (const el of [els.head, els.blank]) el.addEventListener("click", (e) => {
 // The home page plays the demo only in the idle state. Tab or → takes the query on show and plans it at once.
 const demo = typingDemo(els.q, {
   canRun: () => document.body.dataset.status === "idle",
-  take: (q) => { els.q.value = q; clearTimeout(planTimer); plan(q, { push: true }); },
+  take: (q) => { els.q.value = q; cancelTyping(); plan(q, { push: true }); },
 });
 
 /** GET the twelve build-backed home cards once. */
@@ -300,7 +327,7 @@ async function runView(id = ++seq, restore, kind = "view") {
 
 function onSpec(spec) {
   planCtrl?.abort();
-  clearTimeout(planTimer);
+  cancelTyping();
   state.spec = spec;
   state.edited = true;
   state.pending = true;
@@ -328,7 +355,8 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !els.bui
  * builder edit or plan is cancelled at once. The entry's angles become active only when its view lands.
  */
 window.addEventListener("popstate", () => {
-  clearTimeout(planTimer);
+  cancelTyping();
+  retired = null;
   clearTimeout(viewTimer);
   planCtrl?.abort();
   const p = new URLSearchParams(location.search);

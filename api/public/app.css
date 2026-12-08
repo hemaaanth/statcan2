@@ -20,11 +20,12 @@
  */
 .topbar .ask :is(.ask-hint,.ask-status){display:none;flex:none;align-items:center;gap:6px;font:12px/16px var(--mono);white-space:nowrap}
 .topbar .ask .ask-hint{color:var(--quiet)}
-.topbar .ask .ask-status{color:var(--muted)}
+/* The live region stays mounted (never display:none) so a screen reader announces the first "Searching…"; at rest it is empty, so it takes no room. */
+.topbar .ask .ask-status{display:inline-flex;color:var(--muted)}
 body.typing:not(.loading) .ask .ask-hint{display:inline-flex}
-body.loading .ask .ask-status{display:inline-flex}
-.ask-dot{width:6px;height:6px;border-radius:50%;background:var(--hot);animation:pulse 1s ease-in-out infinite}
+.ask-dot{display:none;width:6px;height:6px;border-radius:50%;background:var(--hot);animation:pulse 1s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
+body.loading .ask-dot{display:block}
 @media (prefers-reduced-motion:reduce){.ask-dot{animation:none}}
 /* A plan in flight: the chart it will replace is dimmed. With no chart on screen, "Searching Statistics Canada…" covers the stage. */
 :is(#head,.stage){transition:opacity .15s}

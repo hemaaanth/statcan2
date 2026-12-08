@@ -208,7 +208,9 @@ test("typing plans 750 ms after the last key (3+ characters), Enter plans at onc
 test("a plan in flight: red progress line, 'Searching…' status, dimmed chart; a blank stage shows 'Searching Statistics Canada…'", async (t) => {
   if (!browser) return t.skip(why);
   const { page, holdPlans, errors } = await open(ok);
-  assert.ok(!(await shown(page, ".ask-status")), "no status at rest");
+  // The live region stays mounted at rest (a screen reader then announces the first "Searching…"), empty and dotless.
+  assert.deepEqual(await page.evaluate(() => ({ live: getComputedStyle(document.querySelector(".ask-status")!).display, text: document.getElementById("ask-status-text")!.textContent,
+    dot: getComputedStyle(document.querySelector(".ask-dot")!).display })), { live: "flex", text: "", dot: "none" }, "status mounted, empty at rest");
   let release = holdPlans();
   await page.fill("#q", "rent in toronto");
   await page.press("#q", "Enter");
@@ -325,4 +327,65 @@ test("angle bar overflow: right fade and › only while angles are off-screen; �
   assert.deepEqual([b.end <= 0, b.right, b.left, b.more], [true, false, false, "none"], "every angle fits: no fade, no ›");
   assert.ok(await noHScroll(desk.page));
   await desk.page.close();
+});
+
+test("Back or Forward before the debounce fires drops the typed plan and its Enter ↵ hint", async (t) => {
+  if (!browser) return t.skip(why);
+  const { page, plans, errors } = await open(ok);
+  await page.fill("#q", "rent");
+  await page.press("#q", "Enter");
+  await page.waitForFunction(() => new URLSearchParams(location.search).get("q") === "rent" && new URLSearchParams(location.search).has("s"));
+  await page.waitForSelector('.angles a[aria-current="true"]:not([aria-disabled])');
+  await page.type("#q", " food");
+  assert.ok(await hasClass(page, "typing"));
+  assert.ok(await shown(page, ".ask-hint"));
+  await page.goBack();
+  await page.waitForFunction(() => new URLSearchParams(location.search).get("q") === "inflation");
+  assert.equal(await page.inputValue("#q"), "inflation");
+  assert.ok(!(await hasClass(page, "typing")), "popstate clears body.typing");
+  assert.ok(!(await shown(page, ".ask-hint")), "no stale Enter ↵ hint");
+  await page.waitForTimeout(1000);
+  assert.equal(plans.filter((p) => p.q.includes("food")).length, 0, "the typed plan never ran");
+  assert.ok(!(await shown(page, ".ask-hint")));
+  await page.waitForSelector('.angles a[aria-current="true"]:not([aria-disabled])');
+
+  // Forward too.
+  await page.type("#q", " food");
+  assert.ok(await hasClass(page, "typing"));
+  await page.goForward();
+  await page.waitForFunction(() => new URLSearchParams(location.search).get("q") === "rent");
+  assert.ok(!(await hasClass(page, "typing")));
+  assert.ok(!(await shown(page, ".ask-hint")));
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test("editing the shown question and back again before it plans re-enables its angles", async (t) => {
+  if (!browser) return t.skip(why);
+  const { page, plans, errors } = await open(ok);
+  const disabled = () => page.evaluate(() => [...document.querySelectorAll(".angles a[data-angle-idx]")].map((a) => a.getAttribute("aria-disabled") === "true" || a.hasAttribute("tabindex")));
+  for (const shown of ["inflation", "ai"]) {
+    if (shown !== "inflation") {
+      await page.fill("#q", shown);
+      await page.press("#q", "Enter");
+      await page.waitForFunction((q) => new URLSearchParams(location.search).get("q") === q && new URLSearchParams(location.search).has("s"), shown);
+      await page.waitForSelector('.angles a[aria-current="true"]:not([aria-disabled])');
+    }
+    const n = plans.length;
+    await page.press("#q", "End");
+    await page.keyboard.type("d");
+    assert.ok((await disabled()).every(Boolean), `typing "${shown}d" disables the old angles`);
+    await page.keyboard.press("Backspace");
+    assert.equal(await page.inputValue("#q"), shown);
+    assert.deepEqual(await disabled(), [false, false, false], `back on "${shown}": the angles are live again`);
+    assert.ok(!(await hasClass(page, "typing")), "no Enter ↵ hint");
+    await page.waitForTimeout(1000);
+    assert.equal(plans.length, n, "nothing planned");
+    // The revived bar works: switching an angle shows it.
+    await page.click('.angles a[data-angle-idx="1"]');
+    await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="1"]');
+    assert.equal(new URL(page.url()).searchParams.get("q"), shown);
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
 });
