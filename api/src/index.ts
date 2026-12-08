@@ -10,8 +10,11 @@ import { closePngRenderer } from "./png.ts";
 import { planRoutes } from "./plan.ts";
 import { searchBackend, useLegacyPlanner } from "./planner.ts";
 import { warmSearch } from "./search/catalog.ts";
+import { checkSearchArtifacts } from "./search/artifacts.ts";
 
 const { db, captureDir } = await openFromEnv();
+// Log the mounted search build (/search) once; a missing file falls back instead of failing the first search.
+if (!useLegacyPlanner()) checkSearchArtifacts();
 // Load the search catalog and the query embedder now, so the first search does not pay for them.
 if (!useLegacyPlanner()) warmSearch(searchBackend(db));
 const app = new Hono();

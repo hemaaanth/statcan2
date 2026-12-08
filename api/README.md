@@ -40,6 +40,17 @@ The repo-root `Dockerfile` builds the server (the API reads `api/` and `data/ref
 /data/codesets/{codeSets.json,codeSets.json.sha256}
 ```
 
+Mount the search v2 build (`tools/search_build/update.py --live DIR`) read-only at `/search` as its own volume, separate from `/data`. The image sets `STATCAN_ENRICH`, `STATCAN_MEMBER_INDEX`, `STATCAN_ACRONYMS` and `STATCAN_VECTOR_INDEX` to `/search/current/...`. `current` is a relative symlink to one `gen_*` directory; `update.py` swaps it atomically, and the server opens the generation it finds at start, so restart the container after an update. The server reads four files from a generation, about 135 MB:
+
+| File | Size (gen_u2e_20261208) |
+|---|---|
+| `coord_index.tsv` | 100.4 MB, parsed once at start for the member index; the card builder also reads per-table byte ranges from disk |
+| `enriched_tables.jsonl` | 27.4 MB, loaded at start |
+| `table-vectors-enriched-bge-small.f16` | 6.4 MB, loaded at start |
+| `acronyms.json` | 0.3 MB, loaded at start |
+
+`cards_base.jsonl` and `aliases.jsonl` (17.7 MB) are build inputs; the server never reads them. A whole generation is 146 MB. On Coolify, add a read-only directory mount from the host's live DIR to `/search`. At start the server logs one `search build gen_…` line with the file sizes. A missing file logs a warning and falls back (raw titles, no coord index, hand acronyms only, or the bundled `data/ref` vectors); it does not stop the server. Search answers are weaker until the mount is fixed.
+
 `tmp` must be writable by the `node` user (uid 1000). Leave `STATCAN_UUID` unset. Set `TYPESAFE_API_KEY` and `OPENAI_API_KEY` for the planner. The Docker image includes the identity index at `/app/data/ref/table-embeddings.parquet` and sets `STATCAN_EMBEDDINGS` to it. Rebuild that file when the Normalized catalogue changes. statcan2.ca runs this image on Coolify behind a Cloudflare Tunnel. Pushing to `main` does not auto-deploy; start a deployment through Coolify after pushing, then verify the public API and site.
 
 Node 26 runs the TypeScript directly; no build step. Dependencies include `hono`, `@hono/node-server`, `@duckdb/node-api`, `@modelcontextprotocol/sdk`, `zod`, `@resvg/resvg-js`, `playwright`, `highcharts`, and the locally bundled Geist font files. OG cards render SVG to PNG in-process. Sharing PNGs use bundled headless Chromium; no external screenshot service is needed.

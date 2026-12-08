@@ -2,13 +2,17 @@
 import type { PlanResult, ViewResult, ViewSpec } from "../src/spec.ts";
 import type { Highlights } from "../src/highlights.ts";
 
-export interface RenderState { q: string; plan: PlanResult | null; spec: ViewSpec | null; view: ViewResult | null; error: string | null; highlights?: Highlights | null }
+/** The question's verified readings; `active` is the index on screen (-1: none picked yet). */
+export interface Angles { q: string; items: { label: string | null; spec: ViewSpec }[]; active: number }
+export interface RenderState { q: string; plan: PlanResult | null; spec: ViewSpec | null; view: ViewResult | null; error: string | null; highlights?: Highlights | null; angles?: Angles | null }
 export interface Parts {
   status: "idle" | "need_more" | "no_match" | "ok" | "error";
   head: string; blank: string; table: string; notes: string; download: string; cite: string; api: string;
   counts: { notes: number; cite: number };
 }
 export function parts(state: RenderState): Parts;
+export function planAngles(plan: PlanResult | null, view?: ViewResult | null): Angles | null;
+export function specHref(q: string, spec: ViewSpec): string;
 export function sanitizeNote(input: unknown): string;
 export function statcanZipUrl(pid: string): string;
 /** Finest period spacing in a chart; used to avoid day labels on monthly and quarterly views. */

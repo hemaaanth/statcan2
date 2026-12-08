@@ -14,7 +14,7 @@ import { Embedder } from "../src/search/embed.ts";
 import { encodeVectorIndex, VectorIndex } from "../src/search/vectors.ts";
 import { bindFallbackModel, guardBind, guardPick, pickAndBind, rerankPick } from "../src/search/picker.ts";
 import { reasoningEffort } from "../src/search/openai.ts";
-import { declineRules, heuristicIntent, parseIndexBase, parseTime, readModelTime, acronymTopic } from "../src/search/intent.ts";
+import { categorySides, declineRules, heuristicIntent, parseIndexBase, parseTime, parseTransform, readModelTime, acronymTopic, timeOnlySide } from "../src/search/intent.ts";
 import { Gazetteer } from "../src/search/places.ts";
 import { allowed, buildSpec, checkAsk, defaultMember, freshSiblings, hardIssue, headlineSelection, heuristicSelect, repairAsk, validateSelection, type MemberContext,
   type Selection } from "../src/search/members.ts";
@@ -22,7 +22,7 @@ import { floorFor, judge, pruneEmpty, specKey, summarize } from "../src/search/v
 import { capWithin, censusTopic, freqPrior, freshness, headlinePrior, mergeRanked, rerank, rrf, strongMatch } from "../src/search/hybrid.ts";
 import { getCatalog } from "../src/search/catalog.ts";
 import { parseId } from "../src/search/idroute.ts";
-import { mergeBind, sameCompare, sameGeo, searchPlan, visibleKey } from "../src/search/engine.ts";
+import { MEMBERS_CALLS, mergeBind, sameCompare, sameGeo, searchPlan, visibleKey } from "../src/search/engine.ts";
 import { verifyView } from "../src/search/verify.ts";
 import { unaskedPick } from "../src/search/members.ts";
 import type { Coord } from "../src/search/memindex.ts";
@@ -753,4 +753,45 @@ test("acronym builder: member labels give acronyms (npr, ulc); title acronyms wi
   assert.equal(acr.age, undefined); // a real catalog word
   assert.equal(acr.hrs, undefined); // an everyday abbreviation
   assert.equal(acr.onpr, undefined); // starts with a filler word
+});
+
+// ---------------------------------------------------------------- U3: a time is never a compared side
+
+test("\"compared to a year ago\" is a time comparison: no compared sides, a one-year change, no time words in the topic", () => {
+  for (const side of ["a year ago", "last year", "5 years ago", "three months ago", "the same month last year", "2019", "before the pandemic"])
+    assert.ok(timeOnlySide(side), side);
+  for (const side of ["hydro", "wind electricity generation", "new vehicle sales", "Ontario"]) assert.ok(!timeOnlySide(side), side);
+  assert.equal(categorySides(["new vehicle sales", "a year ago"]), null);
+  assert.deepEqual(categorySides(["hydro", "wind"]), ["hydro", "wind"]);
+  const i = heuristicIntent("are new vehicle sales up compared to a year ago", gaz0);
+  assert.equal(i.compare, null);
+  assert.equal(i.is_comparison, false);
+  assert.equal(i.transform, "pct_change_yoy");
+  assert.deepEqual(i.time, { preset: "2Y" });
+  assert.ok(!/year|ago/.test(i.search_phrases[0]), i.search_phrases[0]);
+  assert.equal(heuristicIntent("rent in toronto vs last year", gaz0).compare, null);
+  assert.equal(parseTransform("rent vs last year"), "pct_change_yoy");
+  assert.deepEqual(parseTime("population compared to 5 years ago").time, { preset: "10Y" });
+  assert.deepEqual(heuristicIntent("hydro vs wind electricity generation", gaz0).compare, ["hydro", "wind electricity generation"]);
+});
+
+test("engine: \"a year ago\" does not fan out members calls; a real unpaired comparison stops at the members call cap", async () => {
+  const { all } = engineFixture();
+  const b = memBackend(all, (pid) => (pid === "32100001" || pid === "32100247" ? "2017-01-01" : "2026-06-01"));
+  const idOf = (user: string, title: string) => [...user.matchAll(/c(\d+): ([^\n]*)/g)].find((m) => m[2].includes(title))?.[1];
+  const answer = (body: { messages: { content: string }[] }) => /^c\d+: /m.test(body.messages[1].content)
+    ? bindAnswer({ pid: `c${idOf(body.messages[1].content, "Milk production and utilization")}` }) : { picks: [], series_dim: null };
+  const ago = await withModel(answer, () => searchPlan(b, "is dairy farm milk production up compared to a year ago"));
+  const members = (r: typeof ago) => r.usage.calls.filter((c) => c.label === "members").length;
+  assert.equal(members(ago), 0, JSON.stringify(ago.steps));
+  assert.ok(!ago.steps.some((s) => /compare unpaired|compared side/.test(s.answer)), JSON.stringify(ago.steps));
+  // Every candidate misses "cheese": each is "compare unpaired", but members calls stop at the cap (first call + 1 retry).
+  const dairy = [0, 1, 2, 3, 4, 5].map((i) => cube(`3210090${i}`, `Dairy milk production table ${i}`, [geo(),
+    dim(2, "Product", "category", [member("Milk production, total", { roles: ["total"] }), member("Butter")])]));
+  const b2 = memBackend(dairy, () => "2026-06-01");
+  const pick0 = (body: { messages: { content: string }[] }) => /^c\d+: /m.test(body.messages[1].content)
+    ? bindAnswer({ pid: `c${idOf(body.messages[1].content, "table 0")}` }) : { picks: [], series_dim: null };
+  const vs = await withModel(pick0, () => searchPlan(b2, "dairy farm milk production vs cheese"));
+  assert.ok(members(vs) <= MEMBERS_CALLS(), `${members(vs)} members calls`);
+  assert.ok(vs.steps.some((s) => s.question === "members_cap"), JSON.stringify(vs.steps));
 });

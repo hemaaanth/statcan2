@@ -136,11 +136,44 @@ export function parseTime(q: string, year = CURRENT_YEAR()): { time: TimeAsk | n
       return { time: { from: String(year - n) }, explicit: true };
     }
   }
+  const ago = yearsAgo(lq);
+  if (ago !== null) {
+    const n = Math.ceil(ago);
+    if (n <= 1) return { time: { preset: "2Y" }, explicit: true };
+    if (n <= 4) return { time: { preset: "5Y" }, explicit: true };
+    if (n <= 9) return { time: { preset: "10Y" }, explicit: true };
+    if (n <= 19) return { time: { preset: "20Y" }, explicit: true };
+    return { time: { from: String(year - n - 1) }, explicit: true };
+  }
   if (/\b(last|past) decade\b/.test(lq)) return { time: { preset: "10Y" }, explicit: true };
   if (/\b(all time|historical(ly)?|long[- ]term|over time since records)\b/.test(lq)) return { time: { preset: "max" }, explicit: true };
   if ((m = lq.match(/\b(?:in|for|during) ((?:19|20)\d\d)\b/))) return { time: { from: m[1], to: m[1] }, explicit: true };
   if ((m = lq.match(/\b((?:19|20)\d\d)\b/)) && Number(m[1]) <= year) return { time: { from: m[1], to: m[1] }, explicit: true };
   return { time: null, explicit: false };
+}
+
+/** "a year ago", "5 years ago", "three months ago": the count of years (months count as a fraction); null when absent. */
+const AGO = /\b(a|an|one|\d+|[a-z]+) (years?|months?|quarters?|decades?) ago\b/;
+function yearsAgo(lq: string): number | null {
+  const m = lq.match(AGO);
+  if (!m) return null;
+  const n = /^(a|an|one)$/.test(m[1]) ? 1 : /^\d+$/.test(m[1]) ? Number(m[1]) : NUM[m[1]] ?? 0;
+  if (!n) return null;
+  return m[2].startsWith("decade") ? n * 10 : m[2].startsWith("year") ? n : m[2].startsWith("quarter") ? n / 4 : n / 12;
+}
+
+/**
+ * A compared side that names only a time ("a year ago", "last year", "5 years ago", "2019", "before the pandemic")
+ * compares the same measure over time. It is not a category, so it never becomes a compared side.
+ */
+const TIME_SIDE = new RegExp(`^(?:(?:the )?same (?:time|month|quarter|period|week) )?(?:${AGO.source.slice(2, -2)}|(?:the )?(?:last|previous|prior) (?:year|month|quarter|decade|week)|(?:in |back in )?(?:19|20)\\d\\d|(?:before|pre)[- ](?:the )?(?:covid(?:-19)?|pandemic)|then|now|today|this (?:year|month|quarter))$`);
+export function timeOnlySide(side: string): boolean {
+  return TIME_SIDE.test(fold(side).replace(/[?!.]+$/, "").replace(/\s+/g, " ").trim());
+}
+/** Compared sides, when at least two remain and none is only a time. */
+export function categorySides(sides: string[] | null | undefined): string[] | null {
+  const s = (sides ?? []).map((x) => x.trim()).filter(Boolean);
+  return s.length >= 2 && !s.some(timeOnlySide) ? s : null;
 }
 
 export function isHistorical(t: TimeAsk | null, year = CURRENT_YEAR()): boolean {
@@ -152,6 +185,8 @@ export function parseTransform(q: string): Transform | null {
   if (/\b(month over month|m\/m|monthly (percent(age)? )?change|monthly growth|month-to-month|quarterly (percent(age)? )?change|quarter over quarter)\b/.test(lq)) return "pct_change_period";
   if (/\b(year over year|year-over-year|yoy|y\/y|annual (percent(age)? )?change|12-month change|inflation rate|growth rate|growth)\b/.test(lq)) return "pct_change_yoy";
   if (/\binflation\b/.test(lq) && !/\b(index|cpi level)\b/.test(lq)) return "pct_change_yoy";
+  // "up compared to a year ago", "vs last year": the change over one year.
+  if (/\b(?:compared (?:to|with)|vs\.?|versus|than|from) (?:(?:the )?same (?:time|month|quarter|period) )?(?:(?:a|one) year ago|last year)\b/.test(lq)) return "pct_change_yoy";
   if (/\b(indexed|index to|rebased|cumulative)\b/.test(lq) || parseIndexBase(q).base) return "index_first";
   return null;
 }
@@ -244,6 +279,8 @@ export function heuristicIntent(q0: string, gaz: Gazetteer): Intent {
   for (const h of hits) content = content.replace(new RegExp(`(?<![a-z0-9])${h.span.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`, "g"), " ");
   content = parseIndexBase(content).rest.replace(/\b(?:indexed|rebased)\b/g, " ").replace(/\b(?:19|20)\d\d\b/g, " ").replace(/\b(by|across|each|every|all) (the )?(provinces?|cmas?|cities|regions?|territor(y|ies)|metropolitan areas?)\b/g, " ")
     .replace(/\b(last|past|previous) (\d+|[a-z]+) (years?|decades?|months?)\b|\bsince (the )?(covid|pandemic)\b/g, " ")
+    // A time a comparison is made against carries no topic: "sales up compared to a year ago" searches "sales up".
+    .replace(new RegExp(`${AGO.source}|\\b(?:the )?(?:same (?:time|month|quarter|period) )?(?:last|previous|prior) (?:year|month|quarter)\\b`, "g"), " ")
     // Comparison words carry no topic (the sides are kept in `compare`); "Toronto vs Vancouver population" searches "population".
     .replace(/(?<![a-z0-9])(?:vs\.?|versus|compared (?:to|with))(?![a-z0-9])/g, " ").replace(/\s+/g, " ").trim()
     // Words left dangling where a place was removed: "population of" -> "population", "average rent in" -> "average rent".
@@ -255,7 +292,7 @@ export function heuristicIntent(q0: string, gaz: Gazetteer): Intent {
   const syn = [...new Set(ws.filter((w) => SYN[w] && !(timeAsk && SPEND_WORD.test(w))).map((w) => SYN[w]))];
   const phrase = [content, ...acr].join(" ").replace(/\s+/g, " ").trim() || lq;
   const ct = tokens(content).filter((t) => !TRANSFORM_WORDS.has(t) && !TIME_WORDS.has(t));
-  const compare = sides.length === 2 ? sides.map((s) => s.trim()) : null;
+  const compare = sides.length === 2 ? categorySides(sides) : null;
   return {
     ...base,
     search_phrases: [phrase, ...(syn.length ? [`${phrase} ${syn.join(" ")}`] : [])],
@@ -381,8 +418,8 @@ export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal)
       time, historical: isHistorical(time), index_base: h.index_base,
       transform: h.index_base ? "index_first" : transform,
       chart_type: null,
-      is_comparison: (r.compare_sides?.length ?? 0) >= 2 || h.is_comparison,
-      compare: h.compare ?? (r.compare_sides?.length >= 2 ? r.compare_sides.slice(0, 4) : null),
+      is_comparison: Boolean(categorySides(r.compare_sides)) || h.is_comparison,
+      compare: h.compare ?? categorySides(r.compare_sides)?.slice(0, 4) ?? null,
       is_broad: Boolean(r.is_broad) && !places.length && !h.compare,
       // U2D: with a time unit asked, a dollar statistic read from "spend" is dropped (time use, not expenditure).
       requested_statistic: TIME_ASK.test(q) && /\b(dollars?|spend\w*|expenditures?|cost)\b/i.test(r.requested_statistic ?? "") ? h.requested_statistic

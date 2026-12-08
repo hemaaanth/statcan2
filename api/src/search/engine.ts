@@ -73,6 +73,8 @@ interface Attempt { pid: string; spec: ViewSpec; view?: ViewResult; summary: Vie
   verified?: boolean; clean?: boolean; scope?: string }
 /** U2D: at most this many more views after the first hard verifier failure. */
 const VERIFY_RETRIES = () => Number(process.env.STATCAN_VERIFY_RETRIES ?? 1);
+/** Members LLM calls per query: the first plus one retry. Past the cap, candidates keep the deterministic selection. */
+export const MEMBERS_CALLS = () => Number(process.env.STATCAN_MEMBERS_CALLS ?? 2);
 /** U2D: the least extra wait for verified alternatives when the main answer failed. */
 const ALT_MIN_WAIT_MS = () => Number(process.env.STATCAN_ALT_MIN_WAIT_MS ?? 600);
 
@@ -395,6 +397,7 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
    * The chosen table takes the pick_and_bind member picks; any other table starts from the deterministic selection.
    * A members call runs only when a required member was not among the carried coordinates (secondCallWhy).
    */
+  let membersCalls = 0;
   const membersOf = async (pid: string, cube: CubeInfo): Promise<Members> => {
     const tmem = performance.now();
     const bound = modelBound && pid === b.pick.primary;
@@ -406,7 +409,9 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
     const boundDims = new Set(bound ? (coords.get(pid) ?? []).map((c) => c.dimId) : []);
     const why = process.env.STATCAN_SECOND_ON_HEADLINE === "1" && !bound ? needsModelWhy(cube, base, ctx) : secondCallWhy(cube, base, ctx, boundDims);
     let m: Members = { selection: base, dropped, why };
-    if (why) {
+    if (why && membersCalls >= MEMBERS_CALLS()) step("members_cap", `${pid}: ${why}; members call cap reached (${MEMBERS_CALLS()})`, "rule");
+    else if (why) {
+      membersCalls++;
       const r = await selectMembers(cube, ctx, signal, { base, why });
       m = { ...r, dropped: [...dropped, ...r.dropped] };
       call(r.usage);

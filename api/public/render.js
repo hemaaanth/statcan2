@@ -352,15 +352,70 @@ export function indexBaseLabel(b) {
 }
 
 /**
- * state: { q, plan, spec, view, error }. Returns HTML strings for each region of the app screen.
- * `blank` is non-empty when the chart area shows a message instead of a chart.
+ * The angles of one question: the planner's verified readings, in its order. `ok` with alternatives: the main chart
+ * first (label filled from its view title), then the alternatives; `need_more` with alternatives: only those, none active
+ * (-1) until one is picked. Null when there is nothing to switch between. app.js keeps this object across angle clicks,
+ * builder edits and Back/Forward (in history.state), because those runs carry no plan.
+ */
+export function planAngles(plan, view) {
+  const alts = plan?.alternatives ?? [];
+  if (!alts.length) return null;
+  const items = alts.map((a) => ({ label: a.label, spec: a.spec }));
+  if (plan.status === "ok" && plan.spec) return { q: plan.q, items: [{ label: (plan.view ?? view)?.title ?? null, spec: plan.spec }, ...items], active: 0 };
+  if (plan.status === "need_more") return { q: plan.q, items, active: -1 };
+  return null;
+}
+
+/** "14100287" → "14-10-0287-01". */
+const tableNumber = (pid) => `${pid.slice(0, 2)}-${pid.slice(2, 4)}-${pid.slice(4)}-01`;
+
+/** An angle label "Title — what (scope)" as a title and a hint: the table numbers, then what it charts and its scope. */
+function angleParts(item) {
+  const label = String(item.label ?? "");
+  const cut = label.indexOf(" — ");
+  const title = cut < 0 ? label : label.slice(0, cut);
+  const rest = cut < 0 ? (label.match(/\s\(([^()]+)\)$/)?.[1] ?? "") : label.slice(cut + 3);
+  const tables = [...new Set((item.spec?.layers ?? []).map((l) => tableNumber(String(l.pid))))].join(", ");
+  return { title: cut < 0 ? title.replace(/\s\([^()]+\)$/, "") : title, hint: [tables, rest].filter(Boolean).join(" · ") };
+}
+
+/** Angle bar under the sub line: the active angle ink-filled, then up to 4 others as links (plain links without JS). */
+function angleBar(angles, q, view) {
+  if (!angles || angles.items.length < 2 || angles.active < 0) return "";
+  const active = angles.items[angles.active];
+  const others = angles.items.map((a, i) => ({ a, i })).filter(({ i }) => i !== angles.active).slice(0, 4);
+  const label = (a, i) => (i === angles.active ? a.label ?? view.title : a.label ?? "Main answer");
+  const cell = (a, i) => {
+    const text = i === angles.active ? label(a, i) : (a.label ? altLabel(a, active.spec) : label(a, i));
+    return `<a class="angle" href="${esc(specHref(q, a.spec))}" data-angle-idx="${i}" title="${esc(label(a, i))}"${i === angles.active ? ' aria-current="true"' : ""}>${esc(text)}</a>`;
+  };
+  return `<nav class="angles" aria-label="Angles"><span class="angles-label">Angles</span>${cell(active, angles.active)}${others.map(({ a, i }) => cell(a, i)).join("")}</nav>`;
+}
+
+/** need_more with verified angles: the user picks one; each is a plain link to its chart without JS. */
+function anglePicker(angles, q, reason) {
+  const rest = String(reason || "").replace(/^continue typing[:.,]?\s*/i, "");
+  const why = rest.charAt(0).toUpperCase() + rest.slice(1);
+  const rows = angles.items.slice(0, 5).map((a, i) => {
+    const { title, hint } = angleParts(a);
+    return `<li><a href="${esc(specHref(q, a.spec))}" data-angle-idx="${i}" title="${esc(a.label)}"><span class="angle-title">${esc(title)}</span>${hint ? `<span class="angle-hint">${esc(hint)}</span>` : ""}</a></li>`;
+  }).join("");
+  return `<div class="blank-idle angle-pick"><p class="blank-msg">Pick an angle for “${esc(q.trim())}”</p>${why ? `<p class="blank-reason">${esc(why)}</p>` : ""}<ul class="angle-list">${rows}</ul></div>`;
+}
+
+/**
+ * state: { q, plan, spec, view, error, angles? }. Returns HTML strings for each region of the app screen.
+ * `blank` is non-empty when the chart area shows a message instead of a chart. `angles` (see planAngles) defaults to
+ * the plan's own.
  */
 export function parts(state) {
   const { q, plan, view, error } = state;
+  const angles = state.angles !== undefined ? state.angles : planAngles(plan, view);
   const status = !q.trim() && !state.spec ? "idle" : plan && plan.status !== "ok" && !state.spec ? plan.status : view ? "ok" : "error";
   const out = { status, head: "", blank: "", table: "", notes: "", download: "", cite: "", api: "", counts: { notes: 0, cite: 0 } };
   if (status === "idle") { out.blank = homeHtml(state.highlights); return out; }
   if (status === "need_more") {
+    if (angles?.items.length) { out.blank = anglePicker(angles, q, plan.reason); return out; }
     // The planner says what is missing ("name a place", "which price?"); show it under the prompt.
     const why = String(plan.reason || "").replace(/^continue typing[:.,]?\s*/i, "");
     out.blank = why
@@ -376,7 +431,6 @@ export function parts(state) {
   }
   if (status === "error") { out.blank = `<p class="blank-msg small">${esc(error || "This chart could not be drawn.")}</p>`; return out; }
 
-  const alts = plan?.alternatives ?? [];
   const sub = subLine(view);
   // One table: number · table title (cut by CSS, full text in title=). Several: linked numbers, titles in tooltips.
   const one = view.sources.length === 1 ? view.sources[0] : null;
@@ -386,14 +440,14 @@ export function parts(state) {
     : view.sources.map(official).join(" · ");
   out.head = `<div class="kicker">${eyebrow}</div>
     <h1 id="view-title">${esc(view.title)}</h1><div class="sub">${esc(sub)}</div>
+    ${angleBar(angles, q, view)}
     ${methodLines(view).map((l) => `<div class="method-line">${esc(l)}</div>`).join("")}
     ${gapLine(view, plan) ? `<div class="method-line gap-note">${esc(gapLine(view, plan))}</div>` : ""}
     ${(() => {
       // The gap note names unpublished series in words, so the engine's per-key no_data lines ("L0:1=25 has no …") go.
       const warns = view.gap_note ? view.warnings.filter((w) => w.code !== "no_data") : view.warnings;
       return error || warns.length ? `<ul class="warnings">${error ? `<li>${esc(error)}</li>` : ""}${warns.map((w) => `<li>${esc(w.message)}</li>`).join("")}</ul>` : "";
-    })()}
-    ${alts.length ? `<div class="alts"><span>Also</span>${alts.map((a) => `<a href="${esc(specHref(q, a.spec))}" title="${esc(a.label)}">${esc(altLabel(a, view.spec))}</a>`).join("")}</div>` : ""}`;
+    })()}`;
   out.blank = chartBlocker(view) ?? "";
   if (out.blank) out.blank = `<p class="blank-msg small">${esc(out.blank)}</p>`;
   out.table = tableHtml(view);

@@ -3,12 +3,16 @@ import { initBuilder } from "./builder.js";
 import { screenshotSpec, clearChart, drawChart } from "./chart.js";
 import { PUBLIC_ORIGIN } from "./export-layout.js";
 import { typingDemo } from "./demo.js";
-import { decodeSpec, encodeSpec, parts, portableSpec } from "./render.js";
+import { decodeSpec, encodeSpec, parts, planAngles, portableSpec } from "./render.js";
 
 const $ = (id) => document.getElementById(id);
 const els = { q: $("q"), head: $("head"), chart: $("chart"), blank: $("blank"), rail: $("rail"), builder: $("builder"), toggle: $("builder-toggle"),
   panels: { table: $("p-table"), notes: $("p-notes"), download: $("p-download"), cite: $("p-cite"), api: $("p-api") } };
 const state = JSON.parse($("app-state").textContent);
+// The question's angles (render.js planAngles) outlive the plan: angle clicks, builder edits and Back/Forward run views
+// without the planner, so the angles travel in state and in each history entry.
+if (state.angles === undefined) state.angles = planAngles(state.plan, state.view);
+const hist = () => (state.angles ? { angles: state.angles } : null);
 
 let planTimer, planCtrl, viewTimer, viewCtrl, seq = 0, inflight = 0;
 const busy = (d) => { inflight = Math.max(0, inflight + d); document.body.classList.toggle("loading", inflight > 0); };
@@ -75,7 +79,7 @@ async function plan(q, { push = false } = {}) {
   state.view = null;
   history[push ? "pushState" : "replaceState"](null, "", url());
   state.view = shown; // the old chart stays on screen until the new one arrives
-  if (!q.trim()) { Object.assign(state, { plan: null, spec: null, view: null, error: null }); return paint(); }
+  if (!q.trim()) { Object.assign(state, { plan: null, spec: null, view: null, error: null, angles: null }); return paint(); }
   planCtrl = new AbortController();
   let body;
   busy(1);
@@ -89,6 +93,7 @@ async function plan(q, { push = false } = {}) {
   } finally { busy(-1); }
   if (id !== seq) return;
   state.plan = body;
+  state.angles = planAngles(body, body.view);
   state.spec = body.spec ?? null;
   state.error = null;
   // The old chart stays up while the spec runs, if the planner did not attach a view.
@@ -102,7 +107,10 @@ function setView(view) {
   state.pending = false;
   // The builder edits this spec and posts it back, so it must be one the server accepts (no empty `in`).
   if (view) state.spec = portableSpec(view.spec);
-  history.replaceState(null, "", url());
+  // The main answer's angle is named by its chart title once that chart lands.
+  const a = state.angles?.items[state.angles.active];
+  if (view && a && a.label == null) a.label = view.title;
+  history.replaceState(hist(), "", url());
   paint();
 }
 
@@ -112,6 +120,37 @@ els.q.addEventListener("input", () => {
   planTimer = setTimeout(() => plan(q), 250);
 });
 els.q.form.addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(planTimer); plan(els.q.value, { push: true }); });
+
+// ---------------------------------------------------------------- angles: the switcher bar and the need_more picker
+
+/**
+ * Show angle `i` of the current question in place: POST its spec to /api/v1/view and push `?q=&s=`, so Back returns
+ * to the previous angle. Every angle stays in the bar; the clicked one becomes active when its chart lands.
+ */
+function pickAngle(i) {
+  const a = state.angles?.items[i];
+  if (!a) return;
+  planCtrl?.abort();
+  clearTimeout(planTimer);
+  clearTimeout(viewTimer);
+  if (i === state.angles.active && state.view && !state.edited) return;
+  state.angles.active = i;
+  state.spec = portableSpec(a.spec);
+  state.edited = false;
+  state.pending = true;
+  state.error = null;
+  history.pushState(hist(), "", url());
+  runView(++seq);
+}
+
+// Only a plain left click switches in place. Middle, Cmd/Ctrl/Shift/Alt and right clicks keep the link's own behaviour
+// (new tab, new window, menu), and without JavaScript the links simply navigate.
+for (const el of [els.head, els.blank]) el.addEventListener("click", (e) => {
+  const link = e.target.closest("a[data-angle-idx]");
+  if (!link || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+  e.preventDefault();
+  pickAngle(Number(link.dataset.angleIdx));
+});
 
 // ---------------------------------------------------------------- home: highlights and the typing demo
 
@@ -164,7 +203,7 @@ function onSpec(spec) {
   state.spec = spec;
   state.edited = true;
   state.pending = true;
-  history.pushState(null, "", url());
+  history.pushState(hist(), "", url());
   clearTimeout(viewTimer);
   const id = ++seq;
   viewTimer = setTimeout(() => runView(id), 200);
@@ -189,6 +228,7 @@ window.addEventListener("popstate", () => {
   const s = p.get("s");
   els.q.value = p.get("q") ?? "";
   state.q = els.q.value;
+  state.angles = history.state?.angles ?? null;
   if (!s) { state.plan = null; return plan(els.q.value); }
   try { state.spec = decodeSpec(s); } catch { state.error = "The chart link is damaged."; return paint(); }
   state.plan = null; // the planner's steps and alternatives belonged to another entry
@@ -231,7 +271,7 @@ function setPopover(tab, { focus = true } = {}) {
   openTab = tab;
   // The open popover is part of what is shown, so the hash names it (no new history entry; Back still steps charts).
   const hash = tab ? `#p-${tab}` : "";
-  if (location.hash !== hash) history.replaceState(null, "", location.pathname + location.search + hash);
+  if (location.hash !== hash) history.replaceState(history.state, "", location.pathname + location.search + hash);
   if (!tab) { if (focus && was) els.rail.querySelector(`[data-tab="${was}"]`).focus({ preventScroll: true }); return; }
   const panel = els.panels[tab];
   panel.classList.add("open");
@@ -381,7 +421,7 @@ relayout.observe(els.chart.parentElement);
 
 paint();
 // Make the link in the bar exact from the first paint: a `q`-only URL gets the resolved `s` (no new history entry).
-if (state.view) history.replaceState(null, "", url());
+if (state.view || state.angles) history.replaceState(hist(), "", url());
 openFromHash();
 // Focus the question box on load, without scrolling. Skip it when the URL hash opens a panel, when focus is already
 // elsewhere, and on the home page with an empty box: there the placeholder plays the typing demo, which focus stops.
