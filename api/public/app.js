@@ -14,8 +14,26 @@ const state = JSON.parse($("app-state").textContent);
 if (state.angles === undefined) state.angles = planAngles(state.plan, state.view);
 const hist = () => (state.angles ? { angles: state.angles } : null);
 
-let planTimer, planCtrl, viewTimer, viewCtrl, seq = 0, inflight = 0;
-const busy = (d) => { inflight = Math.max(0, inflight + d); document.body.classList.toggle("loading", inflight > 0); };
+let planTimer, planCtrl, viewTimer, viewCtrl, seq = 0;
+/** Typing plans this long after the last key (the planner takes about 800 ms); Enter plans at once. */
+const PLAN_DEBOUNCE_MS = 750;
+/** A shorter question waits for more letters or Enter. */
+const PLAN_MIN_CHARS = 3;
+const inflight = { plan: 0, view: 0 };
+const statusText = $("ask-status-text");
+/**
+ * Requests in flight. `loading` shows the progress line and the status at the right of the box: "Searching…" while a
+ * plan runs, "Loading…" for a view alone (an angle switch, a builder edit, Back). `searching` (a plan) dims the chart it
+ * will replace, or covers a blank stage with "Searching Statistics Canada…" (app.css).
+ */
+const busy = (d, kind = "view") => {
+  inflight[kind] = Math.max(0, inflight[kind] + d);
+  const searching = inflight.plan > 0, loading = searching || inflight.view > 0;
+  document.body.classList.toggle("loading", loading);
+  document.body.classList.toggle("searching", searching);
+  const text = searching ? "Searching…" : loading ? "Loading…" : "";
+  if (statusText.textContent !== text) statusText.textContent = text;
+};
 
 /**
  * The URL names the exact chart: `s` is the resolved spec the server returned (ViewResult.spec: member ids, chart type,
@@ -36,6 +54,7 @@ function paint() {
   const p = parts(state);
   document.body.dataset.status = p.status;
   els.head.innerHTML = p.head;
+  watchAngles();
   if (p.status === "ok" && !p.blank) {
     els.blank.hidden = true;
     els.blank.innerHTML = "";
@@ -71,6 +90,7 @@ async function plan(q, { push = false } = {}) {
   viewCtrl?.abort();
   clearTimeout(viewTimer);
   const id = ++seq;
+  document.body.classList.remove("typing");
   state.q = q;
   state.edited = false;
   state.pending = false;
@@ -83,7 +103,7 @@ async function plan(q, { push = false } = {}) {
   if (!q.trim()) { Object.assign(state, { plan: null, spec: null, view: null, error: null, angles: null }); return paint(); }
   planCtrl = new AbortController();
   let body;
-  busy(1);
+  busy(1, "plan");
   try {
     const r = await fetch(`/api/v1/plan?q=${encodeURIComponent(q)}&view=1`, { signal: planCtrl.signal });
     body = await r.json();
@@ -91,14 +111,14 @@ async function plan(q, { push = false } = {}) {
   } catch (e) {
     if (e.name !== "AbortError" && id === seq) { state.error = e.message; paint(); }
     return;
-  } finally { busy(-1); }
+  } finally { busy(-1, "plan"); }
   if (id !== seq) return;
   state.plan = body;
   state.angles = planAngles(body, body.view);
   state.spec = body.spec ?? null;
   state.error = null;
   // The old chart stays up while the spec runs, if the planner did not attach a view.
-  if (body.status === "ok" && body.spec && !body.view) return runView(id);
+  if (body.status === "ok" && body.spec && !body.view) return runView(id, undefined, "plan");
   setView(body.view ?? null);
 }
 
@@ -126,7 +146,9 @@ function setView(view, { push = false } = {}) {
 
 /**
  * Typing a new question cancels the old one at once, not after the debounce: an angle switch, builder edit or plan in
- * flight is dropped (so it can never push an entry for the old question), and the old bar is disabled.
+ * flight is dropped (so it can never push an entry for the old question), and the old bar is disabled. An empty box
+ * goes home at once; a question of 3 or more characters plans 750 ms after the last key; a shorter one waits for more
+ * letters or Enter. Until it plans, "Enter ↵" shows in the box (body.typing).
  */
 els.q.addEventListener("input", () => {
   clearTimeout(planTimer);
@@ -138,11 +160,40 @@ els.q.addEventListener("input", () => {
     planCtrl?.abort();
     retireAngles();
   }
-  planTimer = setTimeout(() => plan(q), 250);
+  document.body.classList.toggle("typing", Boolean(q.trim()) && normQ(q) !== normQ(state.q));
+  if (!q.trim()) return plan(q);
+  if (q.trim().length >= PLAN_MIN_CHARS) planTimer = setTimeout(() => plan(q), PLAN_DEBOUNCE_MS);
 });
 els.q.form.addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(planTimer); plan(els.q.value, { push: true }); });
 
 // ---------------------------------------------------------------- angles: the switcher bar and the need_more picker
+
+/**
+ * The angle bar scrolls sideways. When angles sit off-screen, its wrapper gets `data-more-right` / `data-more-left`:
+ * app.css fades that edge, and `data-more-right` shows the `›` button. Checked on scroll, on resize (the builder
+ * opening, a narrower window) and when fonts load; each paint observes the new bar.
+ */
+function angleEdges() {
+  const nav = els.head.querySelector(".angles");
+  if (!nav) return;
+  const end = nav.scrollWidth - nav.clientWidth;
+  nav.parentElement.toggleAttribute("data-more-left", nav.scrollLeft > 1);
+  nav.parentElement.toggleAttribute("data-more-right", nav.scrollLeft < end - 1);
+}
+const angleSize = new ResizeObserver(angleEdges);
+function watchAngles() {
+  angleSize.disconnect();
+  const nav = els.head.querySelector(".angles");
+  if (nav) { angleSize.observe(nav); if (nav.lastElementChild) angleSize.observe(nav.lastElementChild); }
+}
+document.fonts?.ready.then(angleEdges);
+els.head.addEventListener("scroll", (e) => { if (e.target instanceof Element && e.target.matches(".angles")) angleEdges(); }, true);
+const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+els.head.addEventListener("click", (e) => {
+  if (!e.target.closest(".angles-more")) return;
+  const nav = els.head.querySelector(".angles");
+  nav?.scrollBy({ left: Math.max(120, nav.clientWidth * 0.7), behavior: reducedMotion.matches ? "auto" : "smooth" });
+});
 
 /**
  * Show angle `i` of the current question in place (render.js switchAngle): POST its spec to /api/v1/view, and only when
@@ -225,13 +276,13 @@ async function postView(spec, signal) {
 }
 
 /**
- * POST state.spec and show the view. `restore.angles` (Back/Forward) are the angles of the entry being restored: they
+ * POST state.spec and show the view (`kind` "plan" when it finishes a plan, so the status still says "Searching…"). `restore.angles` (Back/Forward) are the angles of the entry being restored: they
  * become active only when its view lands. On failure the previous bar stays, disabled if it belongs to another question.
  */
-async function runView(id = ++seq, restore) {
+async function runView(id = ++seq, restore, kind = "view") {
   viewCtrl?.abort();
   viewCtrl = new AbortController();
-  busy(1);
+  busy(1, kind);
   let body;
   try {
     body = await postView(state.spec, viewCtrl.signal);
@@ -240,7 +291,7 @@ async function runView(id = ++seq, restore) {
     state.error = e.message; // the last good chart stays; the error shows in the header band
     if (restore && state.angles && normQ(state.angles.q) !== normQ(state.q)) retireAngles();
     return paint();
-  } finally { busy(-1); }
+  } finally { busy(-1, kind); }
   if (id !== seq) return;
   state.error = null;
   if (restore) state.angles = restore.angles;

@@ -54,6 +54,10 @@ test("ok with alternatives: angle bar under the sub line, the main chart active 
   const href = new URL(cells[2][1].replaceAll("&amp;", "&"), "http://x");
   assert.equal(href.searchParams.get("q"), "inflation");
   assert.equal(decodeSpec(href.searchParams.get("s")!).layers[0].pid, "18100268");
+  // The bar sits in a wrapper with the `›` scroll button after it; only app.js (on overflow) sets data-more-*, so the
+  // server-rendered bar shows no fade and no button.
+  assert.match(p.head, /<div class="angles-wrap"><nav class="angles"[^]*<\/nav><button type="button" class="angles-more" tabindex="-1" aria-label="Scroll to more angles">›<\/button><\/div>/);
+  assert.doesNotMatch(p.head, /data-more-/);
 });
 
 test("ok after switching: the clicked angle is active, every other angle stays (up to 5 others)", () => {

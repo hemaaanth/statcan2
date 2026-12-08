@@ -1,4 +1,5 @@
-// Browser checks of app.js history and race handling (review round 2). The page is served by pageRoutes with an empty
+// Browser checks of app.js history and race handling (review round 2), and of the search UX: the typing debounce, the
+// in-flight status, left-aligned blank states and the angle bar's overflow cue. The page is served by pageRoutes with an empty
 // db; /api/v1/plan, /api/v1/view and the rest are stubbed in the browser. Skips when Chromium cannot start.
 import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
@@ -47,13 +48,25 @@ before(async () => {
 });
 after(async () => { await browser?.close(); server?.close(); });
 
-/** `view` decides each POST /api/v1/view; `posts` records every posted spec. */
-async function open(view: (s: ViewSpec, r: Route) => Promise<void> | void) {
-  const page = await browser!.newPage();
+type OpenOpts = { plan?: (q: string) => unknown; viewport?: { width: number; height: number }; wait?: string };
+/**
+ * `view` decides each POST /api/v1/view; `posts` records every posted spec, `plans` every planned question (with its
+ * time). `opts.plan` answers /api/v1/plan (default: an ok chart with two other angles); `holdPlans()` holds each plan
+ * until the returned release runs.
+ */
+async function open(view: (s: ViewSpec, r: Route) => Promise<void> | void, opts: OpenOpts = {}) {
+  const page = await browser!.newPage(opts.viewport ? { viewport: opts.viewport } : {});
   const errors: string[] = [];
   const posts: ViewSpec[] = [];
+  const plans: { q: string; t: number }[] = [];
+  let hold: Promise<void> | null = null;
   page.on("pageerror", (e) => errors.push(e.message));
-  await page.route("**/api/v1/plan?*", (r) => r.fulfill({ json: planFor(new URL(r.request().url()).searchParams.get("q") ?? "") }));
+  await page.route("**/api/v1/plan?*", async (r) => {
+    const q = new URL(r.request().url()).searchParams.get("q") ?? "";
+    plans.push({ q, t: Date.now() });
+    if (hold) await hold;
+    await r.fulfill({ json: (opts.plan ?? planFor)(q) }).catch(() => {});
+  });
   await page.route("**/api/v1/view", async (r) => {
     const s = r.request().postDataJSON() as ViewSpec;
     posts.push(s);
@@ -63,8 +76,9 @@ async function open(view: (s: ViewSpec, r: Route) => Promise<void> | void) {
   await page.goto(`${base}/`);
   await page.fill("#q", "inflation");
   await page.press("#q", "Enter");
-  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="0"]');
-  return { page, errors, posts };
+  await page.waitForSelector(opts.wait ?? '.angles a[aria-current="true"][data-angle-idx="0"]');
+  const holdPlans = () => { let release!: () => void; hold = new Promise<void>((r) => { release = r; }); return () => { hold = null; release(); }; };
+  return { page, errors, posts, plans, holdPlans };
 }
 const ok = (s: ViewSpec, r: Route) => r.fulfill({ json: fakeView(s) });
 const active = (page: Page) => page.evaluate(() => document.querySelector('.angles [aria-current="true"]')?.getAttribute("data-angle-idx") ?? null);
@@ -144,4 +158,171 @@ test("Back cancels a queued builder edit at once: it never posts and never abort
   assert.equal(await active(page), "1");
   assert.ok(!(await page.evaluate(() => location.search)).includes("horizontal"));
   await page.close();
+});
+
+// ---------------------------------------------------------------- search UX (owner review of the visual proof page)
+
+const noHScroll = (page: Page) => page.evaluate(() => document.documentElement.scrollWidth <= document.documentElement.clientWidth);
+const hasClass = (page: Page, c: string) => page.evaluate((c) => document.body.classList.contains(c), c);
+const shown = (page: Page, sel: string) => page.evaluate((sel) => { const e = document.querySelector(sel); return !!e && getComputedStyle(e).display !== "none"; }, sel);
+
+test("typing plans 750 ms after the last key (3+ characters), Enter plans at once, an empty box goes home at once", async (t) => {
+  if (!browser) return t.skip(why);
+  const { page, plans, errors } = await open(ok);
+  const n0 = plans.length;
+  await page.fill("#q", "");
+  await page.type("#q", "rent", { delay: 40 });
+  const typed = Date.now();
+  assert.ok(await hasClass(page, "typing"), "body.typing while the plan is pending");
+  assert.ok(await shown(page, ".ask-hint"), "the Enter ↵ hint shows while typing");
+  assert.equal(await page.textContent(".ask-hint"), "Enter ↵");
+  await page.waitForTimeout(450);
+  assert.equal(plans.length, n0, "no plan while the debounce is pending");
+  await page.waitForTimeout(600);
+  const rent = plans.filter((p) => p.q === "rent");
+  assert.equal(rent.length, 1, JSON.stringify(plans.map((p) => p.q)));
+  const wait = rent[0].t - typed;
+  assert.ok(wait >= 650 && wait < 1100, `planned ${wait} ms after the last key`);
+  assert.equal(plans.filter((p) => /^(r|re|ren)$/.test(p.q)).length, 0, "no plan for a partial word");
+  await page.waitForFunction(() => !document.body.classList.contains("typing"));
+  assert.ok(!(await shown(page, ".ask-hint")), "the hint goes once the plan runs");
+
+  // An empty box goes home at once (no debounce, no planner call).
+  const before = plans.length;
+  await page.fill("#q", "");
+  assert.equal(await page.evaluate(() => document.body.dataset.status), "idle");
+  assert.ok(!(await shown(page, ".ask-hint")), "no hint on an empty box");
+  // Under 3 characters: no auto plan, however long they wait; Enter plans at once.
+  await page.type("#q", "ab");
+  await page.waitForTimeout(1000);
+  assert.equal(plans.length, before, "a 2-character question waits for Enter");
+  const enter = Date.now();
+  await page.press("#q", "Enter");
+  await page.waitForTimeout(150);
+  const ab = plans.find((p) => p.q === "ab");
+  assert.ok(ab && ab.t - enter < 300, `Enter planned after ${ab ? ab.t - enter : "never"} ms`);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test("a plan in flight: red progress line, 'Searching…' status, dimmed chart; a blank stage shows 'Searching Statistics Canada…'", async (t) => {
+  if (!browser) return t.skip(why);
+  const { page, holdPlans, errors } = await open(ok);
+  assert.ok(!(await shown(page, ".ask-status")), "no status at rest");
+  let release = holdPlans();
+  await page.fill("#q", "rent in toronto");
+  await page.press("#q", "Enter");
+  await page.waitForFunction(() => document.body.classList.contains("searching"));
+  await page.waitForTimeout(250); // the .15 s dim transition
+  const s = await page.evaluate(() => ({
+    loading: document.body.classList.contains("loading"), text: document.getElementById("ask-status-text")?.textContent,
+    live: document.querySelector(".ask-status")?.getAttribute("aria-live"),
+    status: getComputedStyle(document.querySelector(".ask-status")!).display,
+    bar: getComputedStyle(document.querySelector(".progress")!, "::after").backgroundColor,
+    head: getComputedStyle(document.getElementById("head")!).opacity, stage: getComputedStyle(document.querySelector(".stage")!).opacity,
+    cover: getComputedStyle(document.querySelector(".searching-state")!).display,
+  }));
+  assert.deepEqual(s, { loading: true, text: "Searching…", live: "polite", status: "flex", bar: "rgb(216, 6, 33)", head: "0.45", stage: "0.45", cover: "none" });
+  release();
+  await page.waitForFunction(() => !document.body.classList.contains("loading"));
+  await page.waitForTimeout(250);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.querySelector(".stage")!).opacity), "1");
+  assert.equal(await page.textContent("#ask-status-text"), "");
+
+  // An angle switch is a view alone: "Loading…", nothing dimmed.
+  let go!: () => void;
+  const held = new Promise<void>((r) => { go = r; });
+  await page.unroute("**/api/v1/view");
+  await page.route("**/api/v1/view", async (r) => { await held; await r.fulfill({ json: fakeView(r.request().postDataJSON()) }).catch(() => {}); });
+  await page.click('.angles a[data-angle-idx="1"]');
+  await page.waitForFunction(() => document.body.classList.contains("loading"));
+  assert.equal(await page.textContent("#ask-status-text"), "Loading…");
+  assert.ok(!(await hasClass(page, "searching")));
+  go();
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="1"]');
+
+  // From the home screen there is no chart to dim: the stage says what is happening, left-aligned.
+  await page.fill("#q", "");
+  release = holdPlans();
+  await page.fill("#q", "rent");
+  await page.press("#q", "Enter");
+  await page.waitForFunction(() => document.body.classList.contains("searching"));
+  const cover = await page.evaluate(() => {
+    const c = document.querySelector(".searching-state")!, m = c.querySelector(".blank-msg")!;
+    return { display: getComputedStyle(c).display, text: m.textContent, align: getComputedStyle(m).textAlign, status: document.body.dataset.status };
+  });
+  assert.deepEqual(cover, { display: "flex", text: "Searching Statistics Canada…", align: "left", status: "idle" });
+  release();
+  await page.waitForFunction(() => document.body.dataset.status === "ok");
+  assert.ok(!(await shown(page, ".searching-state")));
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+const needMore = (q: string) => ({ status: "need_more", q, steps: [], planner: "openai", ms: 1, build_id: "v0", normalized_build_id: "n0",
+  reason: "This could mean several different tables. Verified views that come close are listed below.",
+  alternatives: PIDS.map((pid) => ({ label: `Milk production table ${pid} — Total`, spec: spec(pid) })) });
+const noMatch = (q: string) => ({ status: "no_match", q, steps: [], planner: "openai", ms: 1, build_id: "v0", normalized_build_id: "n0",
+  reason: "Statistics Canada does not publish United States data.", alternatives: [] });
+/** Left edge and text-align of each selector's first match. */
+const edges = (page: Page, sels: string[]) => page.evaluate((sels) => sels.map((s) => {
+  const e = document.querySelector(s)!;
+  return { left: Math.round(e.getBoundingClientRect().left), align: getComputedStyle(e).textAlign };
+}), sels);
+
+for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 }]) {
+  test(`need_more and no_match are left-aligned on one edge with the angle rows (${viewport.width}×${viewport.height})`, async (t) => {
+    if (!browser) return t.skip(why);
+    const pick = await open(ok, { viewport, plan: needMore, wait: ".angle-list a" });
+    const [head, reason, row] = await edges(pick.page, [".angle-pick .blank-msg", ".angle-pick .blank-reason", ".angle-list a"]);
+    assert.equal(head.align, "left");
+    assert.equal(reason.align, "left");
+    assert.equal(head.left, row.left, "the heading starts where the angle rows start");
+    assert.equal(reason.left, row.left);
+    const box = await pick.page.evaluate(() => { const b = document.querySelector(".blank-idle")!.getBoundingClientRect(), s = document.getElementById("blank")!.getBoundingClientRect(); return { l: b.left - s.left, r: s.right - b.right }; });
+    assert.ok(Math.abs(box.l - box.r) <= 1, `the block stays centred in the stage: ${JSON.stringify(box)}`);
+    assert.ok(await noHScroll(pick.page), "no page overflow");
+    assert.deepEqual(pick.errors, []);
+    await pick.page.close();
+
+    const refusal = await open(ok, { viewport, plan: noMatch, wait: ".blank-idle .blank-reason" });
+    const [msg, why2] = await edges(refusal.page, [".blank-idle .blank-msg", ".blank-idle .blank-reason"]);
+    assert.equal(await refusal.page.textContent(".blank-idle .blank-msg"), "Sorry, nothing found");
+    assert.deepEqual([msg.align, why2.align], ["left", "left"]);
+    assert.equal(msg.left, why2.left);
+    assert.ok(await noHScroll(refusal.page));
+    await refusal.page.close();
+  });
+}
+
+test("angle bar overflow: right fade and › only while angles are off-screen; › scrolls right; nothing when all fit", async (t) => {
+  if (!browser) return t.skip(why);
+  const bar = (page: Page) => page.evaluate(() => {
+    const w = document.querySelector(".angles-wrap")!, n = w.querySelector(".angles")!;
+    return { right: w.hasAttribute("data-more-right"), left: w.hasAttribute("data-more-left"), more: getComputedStyle(w.querySelector(".angles-more")!).display,
+      fadeR: getComputedStyle(w, "::after").opacity, fadeL: getComputedStyle(w, "::before").opacity, x: n.scrollLeft, end: n.scrollWidth - n.clientWidth };
+  });
+  const phone = await open(ok, { viewport: { width: 390, height: 844 } });
+  await phone.page.waitForTimeout(250);
+  let b = await bar(phone.page);
+  assert.ok(b.end > 0, "three angles overflow a phone");
+  assert.deepEqual([b.right, b.left, b.more, b.fadeR, b.fadeL], [true, false, "flex", "1", "0"]);
+  assert.ok(await noHScroll(phone.page), "the bar scrolls inside itself, never the page");
+  await phone.page.click(".angles-more");
+  await phone.page.waitForFunction(() => document.querySelector(".angles-wrap")!.hasAttribute("data-more-left"));
+  b = await bar(phone.page);
+  assert.ok(b.x > 0, "› scrolled the row right");
+  for (let i = 0; i < 5 && (await bar(phone.page)).right; i++) { await phone.page.click(".angles-more"); await phone.page.waitForTimeout(400); }
+  await phone.page.waitForTimeout(250);
+  b = await bar(phone.page);
+  assert.deepEqual([b.right, b.left, b.more, b.fadeR, b.fadeL], [false, true, "none", "0", "1"], "at the end: no right cue, left fade");
+  assert.ok(await noHScroll(phone.page));
+  assert.deepEqual(phone.errors, []);
+  await phone.page.close();
+
+  const desk = await open(ok, { viewport: { width: 1440, height: 900 } });
+  b = await bar(desk.page);
+  assert.deepEqual([b.end <= 0, b.right, b.left, b.more], [true, false, false, "none"], "every angle fits: no fade, no ›");
+  assert.ok(await noHScroll(desk.page));
+  await desk.page.close();
 });

@@ -419,7 +419,8 @@ function angleParts(item) {
 }
 
 /** Angle bar under the sub line: the active angle ink-filled, then up to 5 others as links (plain links without JS). The
- * planner gives at most 5 alternatives, so every angle of the question stays reachable after any switch. */
+ * planner gives at most 5 alternatives, so every angle of the question stays reachable after any switch. The `›` button
+ * and the edge fades show only when app.js finds more angles off-screen (`data-more-right` / `data-more-left`). */
 function angleBar(angles, q, view) {
   if (!angles || angles.items.length < 2 || angles.active < 0) return "";
   const active = angles.items[angles.active];
@@ -429,7 +430,8 @@ function angleBar(angles, q, view) {
     const text = i === angles.active ? label(a, i) : (a.label ? altLabel(a, active.spec) : label(a, i));
     return `<a class="angle" href="${esc(specHref(q, a.spec))}" data-angle-idx="${i}" title="${esc(label(a, i))}"${i === angles.active ? ' aria-current="true"' : ""}>${esc(text)}</a>`;
   };
-  return `<nav class="angles" aria-label="Angles"><span class="angles-label">Angles</span>${cell(active, angles.active)}${others.map(({ a, i }) => cell(a, i)).join("")}</nav>`;
+  return `<div class="angles-wrap"><nav class="angles" aria-label="Angles"><span class="angles-label">Angles</span>${cell(active, angles.active)}${others.map(({ a, i }) => cell(a, i)).join("")}</nav>`
+    + `<button type="button" class="angles-more" tabindex="-1" aria-label="Scroll to more angles">›</button></div>`;
 }
 
 /** need_more with verified angles: the user picks one; each is a plain link to its chart without JS. */
