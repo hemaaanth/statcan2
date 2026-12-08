@@ -601,14 +601,14 @@ export async function selectMembers(cube: CubeInfo, ctx: MemberContext, signal?:
 
 // ---------------------------------------------------------------- spec
 
-/** Months in one period of a table's frequency ("Quarterly" 3, "Semi-annual" 6, "Every 2 years" 24); 1 when unknown. */
+/** Months in one observation of a table's frequency: quarterly 3, semi-annual 6, annual or multi-year 12, else 1. Never
+ * more than 12: wds_normalize.period() reads a YYYY reference as one calendar year for every frequency, so an "every 2
+ * years" table still reports one-year observations. */
 function periodMonths(frequency: string | null): number {
   const f = (frequency ?? "").toLowerCase();
-  const every = /every (\d+) years?/.exec(f);
-  if (every) return 12 * Number(every[1]);
   if (/semi|biannual|half/.test(f)) return 6;
   if (/quarter/.test(f)) return 3;
-  if (/annual|yearly/.test(f)) return 12;
+  if (/annual|yearly|every \d+ years?/.test(f)) return 12;
   return 1;
 }
 

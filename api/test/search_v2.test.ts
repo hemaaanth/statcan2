@@ -903,9 +903,14 @@ test("time comparison: 'N months ago' counts back from the table's latest period
   assert.deepEqual(buildSpec(qEnd, heuristicSelect(qEnd, ctxFor("sales")), q2).time, { from: "2026-01" }, "Q3 ends 2026-09-30: Q1 (2026-01-01) -> Q3");
   for (const [frequency, period_max, start] of [["Quarterly", "2026-09-30", "2026-07"], ["Annual", "2025-12-31", "2025-01"],
     ["Annual (fiscal year)", "2025-03-31", "2024-04"], ["Semi-annual", "2026-06-30", "2026-01"], ["Monthly", "2026-10-31", "2026-10"],
-    ["Every 2 years", "2025-12-31", "2024-01"], ["Daily", "2026-10-15", "2026-10"], ["Quarterly", "2026-07-01", "2026-07"],
+    ["Every 2 years", "2025-12-31", "2025-01"], ["Every 5 years", "2021-12-31", "2021-01"], ["Daily", "2026-10-15", "2026-10"], ["Quarterly", "2026-07-01", "2026-07"],
     ["Occasional", "2026-03-31", "2026-03"]] as const)
     assert.equal(latestPeriodStart({ frequency, period_max }), start, `${frequency} ${period_max}`);
+  // A YYYY observation is one calendar year even in an "every 2 years" table: three years back from 2025 is 2022, not 2021.
+  const biennial = { ...oct, frequency: "Every 2 years", period_max: "2025-12-31" };
+  const three = heuristicIntent("volunteering compared to three years ago", gaz0);
+  assert.deepEqual(three.time, { ago: 36 });
+  assert.deepEqual(buildSpec(biennial, heuristicSelect(biennial, ctxFor("volunteering")), three).time, { from: "2022-01" });
   const oneYearEnd = { ...oct, frequency: "Monthly", period_max: "2026-10-31" };
   assert.deepEqual(buildSpec(oneYearEnd, heuristicSelect(oneYearEnd, ctxFor("cpi")), two).time, { from: "2026-08" });
   // Two tables: the later latest period anchors the window.
