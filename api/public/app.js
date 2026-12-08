@@ -349,12 +349,14 @@ function onSpec(spec) {
   state.spec = spec;
   state.edited = true;
   state.pending = true;
-  history.pushState(hist(), "", url());
-  // The edit keeps the question's angles (live, or retired by typing in the box), so resuming it restores the bar.
-  ahead = { restore: { angles: state.angles ?? retired } };
+  // The edit keeps the question's angles (live, or retired by typing in the box). The history entry, the resume
+  // record and the queued view all carry them, so the edited chart lands with its angle bar.
+  const restore = { angles: state.angles ?? retired };
+  history.pushState(restore.angles ? { angles: restore.angles } : null, "", url());
+  ahead = { restore };
   clearTimeout(viewTimer);
   const id = ++seq;
-  viewTimer = setTimeout(() => runView(id), 200);
+  viewTimer = setTimeout(() => runView(id, restore), 200);
 }
 
 const builder = initBuilder({ el: els.builder, getState: () => state, onSpec });

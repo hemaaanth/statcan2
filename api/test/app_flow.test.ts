@@ -497,6 +497,29 @@ test("a builder edit cut off by typing resumes on undo with its angle bar; a que
   await page.close();
 });
 
+test("a builder edit after typing a different query (before 750 ms) lands with its angle bar and history angles", async (t) => {
+  if (!browser) return t.skip(why);
+  const { page, posts, plans, errors } = await open(ok);
+  await page.click('.angles a[data-angle-idx="1"]');
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="1"]');
+  const n = posts.length;
+  // Type a different query (retires the angles, queues a plan), then edit in the builder before the debounce fires.
+  await page.evaluate(`(${typeBox})("inflation rent"); (${builderEdit})()`);
+  await page.waitForTimeout(600); // the edit's 200 ms delay runs out normally; nothing cancels it
+  await page.waitForFunction(() => !document.body.classList.contains("loading"));
+  const r = await page.evaluate(() => ({
+    bar: !!document.querySelector(".angles"),
+    active: document.querySelector('.angles a[aria-current="true"]')?.getAttribute("data-angle-idx") ?? null,
+    hist: (history.state as { angles?: { active: number } } | null)?.angles?.active ?? null }));
+  assert.deepEqual(r, { bar: true, active: "1", hist: 1 }, "the edited chart keeps the angle bar (angle 1 active) and the history entry keeps the angles");
+  assert.equal(posts.length - n, 1, "one post: the edit");
+  assert.equal((posts.at(-1)!.chart as { horizontal?: boolean }).horizontal, true, "it is the edited spec");
+  await page.waitForTimeout(400); // past the 750 ms debounce
+  assert.equal(plans.filter((p) => p.q === "inflation rent").length, 0, "the edit dropped the typed plan");
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
 test("a server-rendered answer is settled: type and undo on a shared link or a blank state never re-plans it", async (t) => {
   if (!browser) return t.skip(why);
   const states = {
