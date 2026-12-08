@@ -5,6 +5,7 @@
  * best member per table x table authority (tier) x 0.5 for discontinued members. $0, local, no network.
  */
 import { readFileSync } from "node:fs";
+import { coordRowOk } from "./artifacts.ts";
 import type { TableDoc } from "./backend.ts";
 import { acronym, SYN } from "./intent.ts";
 import { tokens, words } from "./text.ts";
@@ -71,7 +72,7 @@ export class MemberIndex {
       s = e + 1;
       if (!line) continue;
       const f = line.split("\t");
-      if (f.length < 9 || !f[0]) continue; // malformed row: skipped, never a half-filled coordinate
+      if (!coordRowOk(f)) continue; // malformed row: skipped, never a half-filled coordinate
       const [pid, dimId, memId, label, ppath, dimName, term, depth, total] = f;
       let pi = pidIx.get(pid);
       if (pi === undefined) { pi = this.pids.length; this.pids.push(pid); pidIx.set(pid, pi); }

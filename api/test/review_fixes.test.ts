@@ -8,8 +8,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { artifactProblem, checkSearchArtifacts } from "../src/search/artifacts.ts";
-import { getCardBuilder } from "../src/search/card.ts";
-import { loadCards } from "../src/search/enrich.ts";
+import { coordRowOk } from "../src/search/artifacts.ts";
+import { CardBuilder, getCardBuilder } from "../src/search/card.ts";
+import { cleanCard, enrichDocs, loadCards } from "../src/search/enrich.ts";
+import type { TableDoc } from "../src/search/backend.ts";
 import { getMemberIndex } from "../src/search/memindex.ts";
 import { encodeVectorIndex } from "../src/search/vectors.ts";
 
@@ -110,6 +112,71 @@ test("loaders: a bad cards file gives an empty map, bad lines are skipped, a bad
   }
 });
 
+test("cards: wrong-typed list fields are coerced, so a string `aliases` never throws on .join; the artifact check names it", () => {
+  assert.deepEqual(cleanCard({ pid: "1", aliases: "cpi", not_for: [null, 3, "rent"], unit_families: { a: 1 }, geo_levels: "Canada", tier: 4 }),
+    { pid: "1", aliases: [], not_for: ["rent"], unit_families: [], geo_levels: [], dimensions: [], top_members: [] });
+  assert.equal(cleanCard({ pid: 7 }), undefined, "a number pid is not a pid");
+  assert.equal(cleanCard(["1"]), undefined);
+  const d = realpathSync(mkdtempSync(join(tmpdir(), "cards-")));
+  const rows = [{ pid: "10100001", title: "T1", aliases: "consumer prices", not_for: "x", unit_families: "index", geo_levels: 5 },
+    { pid: "10100002", title: "T2", aliases: ["shelter", null, 9] }];
+  writeFileSync(join(d, "e.jsonl"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");
+  writeFileSync(join(d, "c.tsv"), coordRow("10100001") + "\n" + coordRow("10100002") + "\n");
+  const m = loadCards(join(d, "e.jsonl"));
+  assert.deepEqual(m.get("10100001")!.aliases, []);
+  assert.deepEqual(m.get("10100002")!.aliases, ["shelter"]);
+  const cb = new CardBuilder(join(d, "e.jsonl"), join(d, "c.tsv"));
+  try {
+    assert.match(cb.card("10100001", "prices"), /Aliases: none/);
+    assert.match(cb.card("10100002", "prices"), /shelter/);
+  } finally { cb.close(); }
+  const saved = process.env.STATCAN_ENRICH;
+  process.env.STATCAN_ENRICH = join(d, "e.jsonl");
+  try {
+    const docs = enrichDocs([{ pid: "10100001" }, { pid: "10100002" }] as TableDoc[]);
+    assert.deepEqual(docs.map((x) => x.search_aliases), ["", "shelter"]);
+    assert.deepEqual(docs[0].not_for, []);
+  } finally { if (saved === undefined) delete process.env.STATCAN_ENRICH; else process.env.STATCAN_ENRICH = saved; }
+  assert.equal(artifactProblem("STATCAN_ENRICH", join(d, "e.jsonl")), "first row has malformed aliases, not_for, unit_families, geo_levels");
+  writeFileSync(join(d, "ok.jsonl"), JSON.stringify({ pid: "1", aliases: ["a"], not_for: [] }) + "\n");
+  assert.equal(artifactProblem("STATCAN_ENRICH", join(d, "ok.jsonl")), undefined);
+});
+
+test("artifacts: files from two generations are not mixed; the odd one out is dropped and the cards' acronyms replace it", () => {
+  const live = realpathSync(mkdtempSync(join(tmpdir(), "mixed-")));
+  writeGen(join(live, "gen_a"), ["10100001"], "a");
+  writeGen(join(live, "gen_b"), ["10100001"], "b");
+  const env: NodeJS.ProcessEnv = { STATCAN_ENRICH: join(live, "gen_a", "enriched_tables.jsonl"), STATCAN_MEMBER_INDEX: join(live, "gen_a", "coord_index.tsv"),
+    STATCAN_VECTOR_INDEX: join(live, "gen_b", VEC), STATCAN_ACRONYMS: join(live, "gen_b", "acronyms.json") };
+  const logs: string[] = [];
+  const st = checkSearchArtifacts(env, (m) => logs.push(m));
+  assert.equal(env.STATCAN_VECTOR_INDEX, undefined, "the gen_b vectors leave the env (bundled fallback)");
+  assert.equal(env.STATCAN_ACRONYMS, join(live, "gen_a", "acronyms.json"), "gen_a's acronyms replace gen_b's");
+  assert.equal(env.STATCAN_MEMBER_INDEX, join(live, "gen_a", "coord_index.tsv"));
+  assert.equal(st.find((a) => a.env === "STATCAN_VECTOR_INDEX")!.problem, "from another generation");
+  assert.match(logs[0], /^search build gen_a: /, "only one generation is reported as loaded");
+  assert.ok(!logs.some((l) => /expected one generation/.test(l)), logs.join("\n"));
+  assert.equal(logs.filter((l) => /is from gen_b, not gen_a; dropped \(one generation only\)/.test(l)).length, 2, logs.join("\n"));
+  // Cards in gen_b and the coord index in gen_a: the cards set the generation.
+  const env2: NodeJS.ProcessEnv = { STATCAN_ENRICH: join(live, "gen_b", "enriched_tables.jsonl"), STATCAN_MEMBER_INDEX: join(live, "gen_a", "coord_index.tsv") };
+  checkSearchArtifacts(env2, () => {});
+  assert.equal(env2.STATCAN_MEMBER_INDEX, undefined);
+  assert.equal(env2.STATCAN_ENRICH, join(live, "gen_b", "enriched_tables.jsonl"));
+});
+
+test("coord rows: dim_id and member_id must be integers and the label non-empty", () => {
+  const row = (dim: string, mem: string, label: string) => ["10100001", dim, mem, label, label, "Product", "0", "0", "0"];
+  assert.equal(coordRowOk(row("2", "17", "Canada")), true);
+  assert.equal(coordRowOk(row("x", "17", "Canada")), false);
+  assert.equal(coordRowOk(row("2", "1.5", "Canada")), false);
+  assert.equal(coordRowOk(row("2", "", "Canada")), false);
+  assert.equal(coordRowOk(row("2", "17", "  ")), false);
+  assert.equal(coordRowOk(row("2", "17", "Canada").slice(0, 8)), false);
+  const d = realpathSync(mkdtempSync(join(tmpdir(), "coord-")));
+  writeFileSync(join(d, "c.tsv"), row("2", "x", "Canada").join("\t") + "\n");
+  assert.equal(artifactProblem("STATCAN_MEMBER_INDEX", join(d, "c.tsv")), "first row is not a coord index row");
+});
+
 // ---------------------------------------------------------------- update.py: lock and completeness gate
 
 const TOOLS = fileURLToPath(new URL("../../tools/search_build/", import.meta.url));
@@ -150,6 +217,9 @@ test("update.py: the completeness gate passes a full generation and fails empty,
     short_coords: (g) => writeFileSync(join(g, "coord_index.tsv"), pids.map((p) => `${p}\t1\t2`).join("\n") + "\n"),
     low_coverage: (g) => writeFileSync(join(g, "coord_index.tsv"), coordRow(pids[0]) + "\n"),
     missing_cards: (g) => writeFileSync(join(g, "enriched_tables.jsonl"), JSON.stringify({ pid: pids[0] }) + "\n"),
+    text_dim_id: (g) => writeFileSync(join(g, "coord_index.tsv"), pids.map((p) => coordRow(p)).join("\n") + "\n" + coordRow(pids[0]).replace("\t2\t", "\tx\t") + "\n"),
+    fraction_member_id: (g) => writeFileSync(join(g, "coord_index.tsv"), pids.map((p) => coordRow(p)).join("\n") + "\n" + coordRow(pids[1]).replace("\t1\t", "\t1.5\t") + "\n"),
+    empty_label: (g) => writeFileSync(join(g, "coord_index.tsv"), pids.map((p) => coordRow(p)).join("\n") + "\n" + coordRow(pids[2]).replace("\tMember 1\t", "\t \t") + "\n"),
     truncated_vectors: (g) => writeFileSync(join(g, VEC), readFileSync(join(g, VEC)).subarray(0, -2)),
   };
   for (const [name, spoil] of Object.entries(cases)) { writeGen(join(root, name), pids); spoil(join(root, name)); }
@@ -171,6 +241,8 @@ print(json.dumps(out))
   assert.match(out.low_coverage[1].join(";"), /coord coverage 0\.333 is below 0\.95/);
   assert.match(out.retired[1].join(";"), /retired tables are still present/);
   assert.match(out.empty_acronyms[1].join(";"), /acronyms\.json: missing, empty or not a regular file/);
+  for (const name of ["text_dim_id", "fraction_member_id", "empty_label"])
+    assert.match(out[name][1].join(";"), /coord_index\.tsv: line 4 needs a pid, integer dim_id and member_id, and a label/, name);
 });
 
 // ---------------------------------------------------------------- concepts.csv: legacy planner only

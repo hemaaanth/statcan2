@@ -7,9 +7,34 @@ import { readFileSync } from "node:fs";
 import type { TableDoc } from "./backend.ts";
 import { fold } from "./text.ts";
 
-interface Card {
-  pid: string; aliases?: string[]; not_for?: string[]; tier?: string; card_text?: string;
+/** One enriched_tables.jsonl row after cleanCard: every field has its declared type or is absent. */
+export interface Card {
+  pid: string; title?: string; survey?: string; tier?: string; card_text?: string; period_max?: string; frequency?: string;
+  cansim_id?: string; table_number?: string; archived?: boolean;
+  aliases?: string[]; not_for?: string[]; unit_families?: string[]; geo_levels?: string[];
   dimensions?: { name: string; role: string }[]; top_members?: { dim: string; labels: string[] }[];
+}
+
+const STRING_FIELDS = ["title", "survey", "tier", "card_text", "period_max", "frequency", "cansim_id", "table_number"] as const;
+export const CARD_LIST_FIELDS = ["aliases", "not_for", "unit_families", "geo_levels"] as const;
+const strings = (x: unknown): string[] => (Array.isArray(x) ? x.filter((v): v is string => typeof v === "string") : []);
+const isObj = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null && !Array.isArray(x);
+
+/**
+ * A card row with every field coerced to its type, or undefined without a string pid. A wrong-typed field (a string
+ * `aliases`, a number `tier`, a null list item) becomes empty or absent, so no caller can throw on `.join` or `.map`.
+ */
+export function cleanCard(raw: unknown): Card | undefined {
+  if (!isObj(raw) || typeof raw.pid !== "string" || !raw.pid) return undefined;
+  const c: Card = { pid: raw.pid };
+  for (const k of STRING_FIELDS) if (typeof raw[k] === "string") c[k] = raw[k] as string;
+  if (raw.archived === true) c.archived = true;
+  for (const k of CARD_LIST_FIELDS) c[k] = strings(raw[k]);
+  c.dimensions = (Array.isArray(raw.dimensions) ? raw.dimensions : []).filter(isObj)
+    .filter((d) => typeof d.name === "string" && typeof d.role === "string").map((d) => ({ name: d.name as string, role: d.role as string }));
+  c.top_members = (Array.isArray(raw.top_members) ? raw.top_members : []).filter(isObj)
+    .filter((m) => typeof m.dim === "string").map((m) => ({ dim: m.dim as string, labels: strings(m.labels) }));
+  return c;
 }
 
 /** U2D: labels of the measure-role dimensions (from the enriched metadata, so new tables get them with no curation). */
@@ -34,8 +59,8 @@ export function loadCards(path: string, log: (m: string) => void = console.warn)
   for (const l of text.split("\n")) {
     if (!l.trim()) continue;
     try {
-      const c = JSON.parse(l) as Card;
-      if (c && typeof c.pid === "string") map.set(c.pid, c); else bad++;
+      const c = cleanCard(JSON.parse(l));
+      if (c) map.set(c.pid, c); else bad++;
     } catch { bad++; }
   }
   if (bad) log(`warning: search cards at ${path}: ${bad} malformed line(s) skipped, ${map.size} kept`);

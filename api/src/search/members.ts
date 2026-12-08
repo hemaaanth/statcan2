@@ -665,7 +665,6 @@ export function levelGuard(cube: CubeInfo, sel: Selection): Selection | null {
 
 /** One spec over one or more tables (a comparison whose sides live in two tables gets two layers). */
 export function buildSpec(cube: CubeInfo, sel: Selection, intent: Intent, more: { cube: CubeInfo; sel: Selection }[] = []): ViewSpec {
-  const chart: ChartType = intent.chart_type === "bar" || cube.kind === "snapshot" ? "bar" : "line";
   let transform: Transform = intent.index_base ? "index_first" : intent.transform;
   const all = [cube, ...more.map((x) => x.cube)];
   if (transform === "pct_change_yoy" && all.some((c) => c.frequency && /occasional|census|every 5/i.test(c.frequency))) transform = "level";
@@ -675,6 +674,8 @@ export function buildSpec(cube: CubeInfo, sel: Selection, intent: Intent, more: 
     if (g && gm.every((x) => x.sel)) { sel = g; more = gm as { cube: CubeInfo; sel: Selection }[]; }
     else transform = "level";
   }
+  // A change over a window is one value per series: it is drawn as bars.
+  const chart: ChartType = intent.chart_type === "bar" || cube.kind === "snapshot" || transform === "pct_change_window" ? "bar" : "line";
   const spec: ViewSpec = { v: 1, layers: [layerOf(cube, sel), ...more.map((x) => layerOf(x.cube, x.sel))], time: timeWindow(intent), transform,
     chart: { type: chart } };
   if (intent.index_base && transform === "index_first") spec.index_base = intent.index_base;

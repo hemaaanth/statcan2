@@ -1,0 +1,147 @@
+// Browser checks of app.js history and race handling (review round 2). The page is served by pageRoutes with an empty
+// db; /api/v1/plan, /api/v1/view and the rest are stubbed in the browser. Skips when Chromium cannot start.
+import assert from "node:assert/strict";
+import { after, before, test } from "node:test";
+import type { AddressInfo } from "node:net";
+import { serve } from "@hono/node-server";
+import type { Browser, Page, Route } from "playwright";
+import { pageRoutes } from "../src/pages.ts";
+import type { ViewResult, ViewSpec } from "../src/spec.ts";
+
+const spec = (pid: string): ViewSpec => ({ v: 1, layers: [{ pid, dims: { "1": { use: "fixed", members: { eq: 1 } } } }],
+  time: { preset: "10Y" }, transform: "level", chart: { type: "line" } } as unknown as ViewSpec);
+const PIDS = ["18100006", "18100004", "18100268"];
+
+function fakeView(s: ViewSpec): ViewResult {
+  const pid = s.layers[0].pid;
+  const tn = `${pid.slice(0, 2)}-${pid.slice(2, 4)}-${pid.slice(4)}-01`;
+  return {
+    build_id: "v0", normalized_build_id: "n0", spec: s, title: `Chart ${pid}`, subtitle: "Canada", gap_note: null,
+    gap_parts: { unpublished: null, time: null }, index_note: null, x: { kind: "time" },
+    axes: [{ unit: "Index", scale: "units", unit_family: "index" }],
+    series: [{ key: "L0:1=1", layer: 0, pid, name: "Canada", coordinate: [{ dimension_id: 1, dimension: "Geography", member_ids: [1], label: "Canada" }],
+      kind: "observed", group_method: null, group_members: [], vectors: ["v1"], unit: "Index", scale: "units", unit_family: "index", axis: 0,
+      color: 0, hidden: false, points: [["2025-01-01", "2025-01-01", 100, ""], ["2026-01-01", "2026-01-01", 103, ""]], gaps: [],
+      coverage: { first: "2025-01-01", last: "2026-01-01" }, unpublished: false }],
+    period: { from: "2025-01-01", to: "2026-01-01" }, notes: [], group_notes: [],
+    sources: [{ pid, table_number: tn, title: `Table ${pid}`, family: "wds", frequency: "Monthly", citation: "c", url: "u", marks: [] }],
+    warnings: [], links: { self: "http://x/api/v1/view", parquet: "http://x/p", csv: "http://x/c", png: "http://x/i", page: "http://x/" },
+  } as unknown as ViewResult;
+}
+const planFor = (q: string) => ({ status: "ok", q, steps: [], planner: "openai", ms: 1, build_id: "v0", normalized_build_id: "n0",
+  spec: spec(PIDS[0]), view: fakeView(spec(PIDS[0])),
+  alternatives: PIDS.slice(1).map((pid) => ({ label: `Table ${pid} — Total`, spec: spec(pid) })) });
+
+const db = { manifest: { build_id: "v0", summary: { ok: 0 }, tables: {}, built_at_utc: "2026-12-08T00:00:00Z" },
+  normalized: { build_id: "n0", built_at_utc: "2026-12-08T00:00:00Z" }, info: new Map(), provenance: {} };
+
+let server: ReturnType<typeof serve> | undefined, base = "", browser: Browser | undefined, why = "";
+before(async () => {
+  try {
+    const { chromium } = await import("playwright");
+    browser = await chromium.launch();
+  } catch (e) { why = `chromium unavailable: ${(e as Error).message.split("\n")[0]}`; return; }
+  const app = pageRoutes({ db, captureDir: undefined } as unknown as Parameters<typeof pageRoutes>[0]);
+  await new Promise<void>((ok) => { server = serve({ fetch: app.fetch, port: 0, hostname: "127.0.0.1" }, () => ok()); });
+  base = `http://127.0.0.1:${(server!.address() as AddressInfo).port}`;
+});
+after(async () => { await browser?.close(); server?.close(); });
+
+/** `view` decides each POST /api/v1/view; `posts` records every posted spec. */
+async function open(view: (s: ViewSpec, r: Route) => Promise<void> | void) {
+  const page = await browser!.newPage();
+  const errors: string[] = [];
+  const posts: ViewSpec[] = [];
+  page.on("pageerror", (e) => errors.push(e.message));
+  await page.route("**/api/v1/plan?*", (r) => r.fulfill({ json: planFor(new URL(r.request().url()).searchParams.get("q") ?? "") }));
+  await page.route("**/api/v1/view", async (r) => {
+    const s = r.request().postDataJSON() as ViewSpec;
+    posts.push(s);
+    await view(s, r);
+  });
+  await page.route(/\/api\/v1\/(highlights|cubes|regions)/, (r) => r.fulfill({ status: 404, json: { error: "stub" } }));
+  await page.goto(`${base}/`);
+  await page.fill("#q", "inflation");
+  await page.press("#q", "Enter");
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="0"]');
+  return { page, errors, posts };
+}
+const ok = (s: ViewSpec, r: Route) => r.fulfill({ json: fakeView(s) });
+const active = (page: Page) => page.evaluate(() => document.querySelector('.angles [aria-current="true"]')?.getAttribute("data-angle-idx") ?? null);
+const pidOf = (search: string) => new URLSearchParams(search).get("s") ? search : "";
+
+test("typing while an angle's /view is held: the old angles are disabled at once and no old-query entry is pushed", async (t) => {
+  if (!browser) return t.skip(why);
+  let release!: () => void;
+  const held = new Promise<void>((r) => { release = r; });
+  const { page, errors } = await open(async (s, r) => { await held; await r.fulfill({ json: fakeView(s) }).catch(() => {}); });
+  const len0 = await page.evaluate(() => history.length);
+  const url0 = await page.evaluate(() => location.search);
+  await page.click('.angles a[data-angle-idx="2"]');
+  await page.waitForFunction(() => document.querySelector('.angles a[data-angle-idx="2"]')?.getAttribute("aria-busy") === "true");
+  // Type one key: well inside the 250 ms debounce, the old bar is already disabled.
+  await page.type("#q", "x");
+  const disabled = await page.evaluate(() => [...document.querySelectorAll("a[data-angle-idx]")].map((a) => a.getAttribute("aria-disabled")));
+  assert.ok(disabled.length && disabled.every((d) => d === "true"), JSON.stringify(disabled));
+  release();
+  await page.waitForTimeout(150); // the held answer arrives (or was aborted) before the debounced plan runs
+  assert.equal(await page.evaluate(() => history.length), len0, "no entry pushed for the old question");
+  assert.equal(await page.evaluate(() => location.search), url0, "the URL still names the old chart, not the late angle");
+  // The new question then plans and replaces the entry (typing never pushes).
+  const typed = await page.inputValue("#q");
+  assert.notEqual(typed.trim(), "inflation");
+  await page.waitForFunction((q) => new URLSearchParams(location.search).get("q") === q, typed);
+  assert.equal(await page.evaluate(() => history.length), len0);
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test("Back with a failing /view keeps the previous active angle; a later Back that succeeds restores that entry's angle", async (t) => {
+  if (!browser) return t.skip(why);
+  let fail = false;
+  const { page, errors } = await open((s, r) => fail ? r.fulfill({ status: 500, json: { error: "boom" } }) : ok(s, r));
+  await page.click('.angles a[data-angle-idx="1"]');
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="1"]');
+  await page.click('.angles a[data-angle-idx="2"]');
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="2"]');
+  fail = true;
+  await page.evaluate(() => history.back());
+  await page.waitForFunction(() => /boom/.test(document.body.innerText));
+  assert.equal(await active(page), "2", "the restored entry's angle (1) is not marked active while chart 2 stays on screen");
+  assert.match(await page.textContent("#head h1") ?? "", /Chart 18100268/);
+  fail = false;
+  await page.evaluate(() => history.back());
+  await page.waitForFunction(() => document.querySelector("#head h1")?.textContent?.includes("Chart 18100006"));
+  assert.equal(await active(page), "0");
+  assert.ok(pidOf(await page.evaluate(() => location.search)));
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test("Back cancels a queued builder edit at once: it never posts and never aborts the restored view", async (t) => {
+  if (!browser) return t.skip(why);
+  const { page, posts } = await open(ok);
+  await page.click('.angles a[data-angle-idx="1"]');
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="1"]');
+  const before = posts.length;
+  const aborted: string[] = [];
+  page.on("requestfailed", (r) => { if (r.url().includes("/api/v1/view")) aborted.push(r.failure()?.errorText ?? "failed"); });
+  // A builder edit (the same delegated change handler the builder's own controls use), then Back inside its 200 ms delay.
+  await page.evaluate(() => {
+    const b = document.getElementById("builder")!;
+    const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: true });
+    box.dataset.act = "horizontal";
+    b.append(box);
+    box.dispatchEvent(new Event("change", { bubbles: true }));
+    history.back();
+  });
+  await page.waitForTimeout(400); // past the edit's 200 ms delay
+  const later = posts.slice(before);
+  // Exactly one view: the restored entry's. Before the fix the queued edit's timer fired too, aborted it and posted again.
+  assert.equal(later.length, 1, JSON.stringify(later.map((s) => s.chart)));
+  assert.deepEqual(aborted, [], "the restored entry's view is not aborted by the cancelled edit");
+  assert.ok(later.every((s) => !(s.chart as { horizontal?: boolean }).horizontal), JSON.stringify(later.map((s) => s.chart)));
+  assert.equal(await active(page), "1");
+  assert.ok(!(await page.evaluate(() => location.search)).includes("horizontal"));
+  await page.close();
+});

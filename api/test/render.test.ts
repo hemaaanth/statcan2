@@ -191,6 +191,21 @@ test("switchAngle: a newer click or query drops the older answer, and an abort s
   assert.equal(angles.active, 0);
 });
 
+test("switchAngle: once the box holds a new question, a late answer is dropped: no commit, no history push, no error", async () => {
+  const angles = planAngles(plan({ spec: spec("18100006"), alternatives: alts, q: "inflation" }), fakeView(spec("18100006"), "CPI"))!;
+  const s = switcher();
+  let box = "inflation";
+  // The user types while /view is held: the same sequence id is still current, but the box changed.
+  assert.equal(await switchAngle(angles, 2, { ...s.deps(async () => { box = "rent in toronto"; return "late"; }), box: () => box }), "dropped");
+  assert.equal(await switchAngle(angles, 2, { ...s.deps(async () => { box = "rent"; throw new Error("500"); }), box: () => box }), "dropped");
+  assert.deepEqual(s.calls, ["post", "post"], "no commit (so no pushState) and no error for the old question");
+  assert.equal(angles.active, 0);
+  // Whitespace-only edits keep the question; the switch commits.
+  box = "  inflation ";
+  assert.equal(await switchAngle(angles, 2, { ...s.deps(async () => "V2"), box: () => box }), "ok");
+  assert.equal(angles.active, 2);
+});
+
 test("need_more picker: a failed pick shows the error as an alert above the same list", () => {
   const p = parts({ q: "economy", plan: plan({ status: "need_more", q: "economy", alternatives: alts }), spec: null, view: null, error: "Server error 502" });
   assert.equal(p.status, "need_more");

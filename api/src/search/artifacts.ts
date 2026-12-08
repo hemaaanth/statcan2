@@ -6,8 +6,12 @@
  *   1. Pin: each configured path's directory is resolved with realpathSync ONCE (so /search/current becomes
  *      /search/gen_<ts>), and the env is rewritten to the pinned paths. Every loader (cards, coord index, vectors,
  *      acronyms) then reads that one generation, even when update.py swaps `current` while the server runs.
- *   2. Check: a path must be a readable, non-empty regular file whose head parses (JSONL line, JSON object, TSV row,
- *      vector header). A bad path is dropped from the env with a warning, so the engine falls back:
+ *   2. One generation: when the files resolve to two different gen_* directories, only the cards' generation (or the
+ *      first file's) is kept; a file from another gen_* is dropped like a bad file. Files outside gen_* directories
+ *      (a hand-made dev setup) are kept with a warning.
+ *   3. Check: a path must be a readable, non-empty regular file whose head parses (a JSONL card row with a pid and list
+ *      fields that are lists of strings, a JSON object, a coord index row with integer ids and a label, a vector
+ *      header). A bad path is dropped from the env with a warning, so the engine falls back:
  *        no cards       -> raw catalog titles only, no card builder
  *        no coord index -> members are read from the table metadata
  *        no acronyms    -> hand-written acronyms only
@@ -33,6 +37,16 @@ export interface ArtifactStatus { env: string; what: string; path?: string; byte
 export function generationOf(path: string): string | undefined {
   try { return basename(dirname(realpathSync(path))); } catch { return undefined; }
 }
+
+/** A coord_index.tsv row: 9+ fields, a pid, integer dim_id and member_id, and a non-empty label. update.py checks the same. */
+export function coordRowOk(f: string[]): boolean {
+  return f.length >= 9 && f[0] !== "" && /^\d+$/.test(f[1]) && /^\d+$/.test(f[2]) && f[3].trim() !== "";
+}
+
+const OTHER_GEN = "from another generation";
+
+/** Card list fields (enrich.ts CARD_LIST_FIELDS): when present they must be lists of strings. */
+const CARD_LISTS = ["aliases", "not_for", "unit_families", "geo_levels"];
 
 /** First `n` bytes of a file. */
 function head(path: string, n: number): Buffer {
@@ -65,10 +79,12 @@ export function artifactProblem(env: string, path: string): string | undefined {
     const first = text.split("\n").find((l) => l.trim());
     if (!first) return "no rows";
     if (env.endsWith("ENRICH")) {
-      const row = JSON.parse(first) as { pid?: unknown } | null;
-      return typeof row?.pid === "string" ? undefined : "first row has no pid";
+      const row = JSON.parse(first) as Record<string, unknown> | null;
+      if (typeof row?.pid !== "string") return "first row has no pid";
+      const wrong = CARD_LISTS.filter((k) => row[k] !== undefined && !(Array.isArray(row[k]) && (row[k] as unknown[]).every((v) => typeof v === "string")));
+      return wrong.length ? `first row has malformed ${wrong.join(", ")}` : undefined;
     }
-    return first.split("\t").length >= 9 ? undefined : "first row is not a coord index row";
+    return coordRowOk(first.split("\t")) ? undefined : "first row is not a coord index row";
   } catch (e) {
     return e instanceof SyntaxError ? "does not parse" : "not readable";
   }
@@ -89,12 +105,25 @@ export function checkSearchArtifacts(env: NodeJS.ProcessEnv = process.env, log: 
     env[k] = real;
     out.push({ env: k, what, path: real, bytes: statSync(real).size });
   }
+  // One generation: the cards' gen_* (else the first file's) wins; a file from another gen_* is dropped.
+  const genOf = (a: ArtifactStatus) => { const g = basename(dirname(a.path!)); return /^gen_/.test(g) ? g : undefined; };
+  const kept = out.filter((a) => a.bytes !== undefined && genOf(a));
+  const main = kept.length ? genOf(kept.find((a) => a.env === "STATCAN_ENRICH") ?? kept[0]) : undefined;
+  const dropped: string[] = [];
+  for (const a of kept) {
+    if (genOf(a) === main) continue;
+    delete env[a.env];
+    dropped.push(`warning: search ${a.what} at ${a.path} (${a.env}) is from ${genOf(a)}, not ${main}; dropped (one generation only)`);
+    Object.assign(a, { missing: true, bytes: undefined, problem: OTHER_GEN });
+  }
   // acronyms.json next to the cards is read when STATCAN_ACRONYMS is unset: name it, so it is pinned and checked too.
-  if (!env.STATCAN_ACRONYMS && env.STATCAN_ENRICH && !out.find((x) => x.env === "STATCAN_ACRONYMS")!.missing) {
+  // It also replaces an acronyms file dropped for coming from another generation.
+  const acr = out.find((x) => x.env === "STATCAN_ACRONYMS")!;
+  if (!env.STATCAN_ACRONYMS && env.STATCAN_ENRICH && (!acr.missing || acr.problem === OTHER_GEN)) {
     const p = join(dirname(env.STATCAN_ENRICH), "acronyms.json");
     if (!artifactProblem("STATCAN_ACRONYMS", p)) {
       env.STATCAN_ACRONYMS = p;
-      Object.assign(out.find((x) => x.env === "STATCAN_ACRONYMS")!, { path: p, bytes: statSync(p).size });
+      Object.assign(acr, { path: p, bytes: statSync(p).size, missing: undefined, problem: undefined });
     }
   }
   const found = out.filter((a) => a.bytes !== undefined);
@@ -102,7 +131,8 @@ export function checkSearchArtifacts(env: NodeJS.ProcessEnv = process.env, log: 
   const mb = (n: number) => `${(n / 1e6).toFixed(1)} MB`;
   if (found.length) log(`search build ${gens.join(" + ")}: ${found.map((a) => `${a.what} ${mb(a.bytes!)}`).join(", ")} (${mb(found.reduce((s, a) => s + a.bytes!, 0))})`);
   if (gens.length > 1) log(`warning: search files come from ${gens.length} directories (${gens.join(", ")}); expected one generation`);
-  for (const a of out.filter((x) => x.missing)) log(`warning: search ${a.what} at ${a.path} (${a.env}): ${a.problem}; falling back. Is the search build mounted at /search?`);
+  for (const m of dropped) log(m);
+  for (const a of out.filter((x) => x.missing && x.problem !== OTHER_GEN)) log(`warning: search ${a.what} at ${a.path} (${a.env}): ${a.problem}; falling back. Is the search build mounted at /search?`);
   if (!found.length && !out.some((a) => a.missing)) log("search build: none configured (raw catalog titles, bundled vectors)");
   return out;
 }

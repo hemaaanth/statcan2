@@ -14,7 +14,7 @@ import { Embedder } from "../src/search/embed.ts";
 import { encodeVectorIndex, VectorIndex } from "../src/search/vectors.ts";
 import { bindFallbackModel, guardBind, guardPick, pickAndBind, rerankPick } from "../src/search/picker.ts";
 import { chatJson, LlmError, llmErrorCode, reasoningEffort } from "../src/search/openai.ts";
-import { categorySides, declineRules, heuristicIntent, parseIndexBase, parseTime, parseTransform, readModelTime, acronymTopic, timeOnlySide } from "../src/search/intent.ts";
+import { categorySides, comparedSpan, declineRules, heuristicIntent, parseIndexBase, parseTime, parseTransform, readModelTime, acronymTopic, timeOnlySide } from "../src/search/intent.ts";
 import { Gazetteer } from "../src/search/places.ts";
 import { allowed, buildSpec, checkAsk, defaultMember, freshSiblings, hardIssue, headlineSelection, heuristicSelect, repairAsk, validateSelection, type MemberContext,
   type Selection } from "../src/search/members.ts";
@@ -772,7 +772,7 @@ test("\"compared to a year ago\" is a time comparison: no compared sides, a one-
   assert.ok(!/year|ago/.test(i.search_phrases[0]), i.search_phrases[0]);
   assert.equal(heuristicIntent("rent in toronto vs last year", gaz0).compare, null);
   assert.equal(parseTransform("rent vs last year"), "pct_change_yoy");
-  assert.deepEqual(parseTime("population compared to 5 years ago").time, { preset: "10Y" });
+  assert.deepEqual(parseTime("population compared to 5 years ago").time, { preset: "5Y" }); // exactly the compared span
   assert.deepEqual(heuristicIntent("hydro vs wind electricity generation", gaz0).compare, ["hydro", "wind electricity generation"]);
 });
 
@@ -849,6 +849,63 @@ test("verifier: a time-spent ask rejects a dollars chart; spending over time sti
   const moneyQ = "household spending on food over time";
   assert.deepEqual(verifyView(view([{ name: "Food", unit: "Dollars", fam: "currency" }]), c, heuristicIntent(moneyQ, gaz0), moneyQ, fresh)
     .filter((x) => x.check === "unit"), []);
+});
+
+// ---------------------------------------------------------------- review round 2: time comparisons and duration units
+
+test("time comparison: 'compared to five years ago' is a 5-year window change on bars; 'vs last month' is the previous period", () => {
+  for (const q of ["population compared to five years ago", "jobs vs 5 years ago", "rent compared with the same month five years ago"]) {
+    assert.equal(parseTransform(q), "pct_change_window", q);
+    assert.deepEqual(parseTime(q).time, { preset: "5Y" }, q);
+    const i = heuristicIntent(q, gaz0);
+    assert.equal(i.transform, "pct_change_window", q);
+    assert.equal(i.compare, null, q);
+  }
+  assert.deepEqual(parseTime("gdp compared to a decade ago").time, { preset: "10Y" });
+  assert.deepEqual(parseTime("gdp compared to 7 years ago", 2026).time, { from: "2019" });
+  for (const q of ["cpi compared to last month", "cpi vs last month", "rent vs the previous month", "sales compared to a month ago", "gdp vs last quarter"]) {
+    assert.equal(parseTransform(q), "pct_change_period", q);
+    assert.equal(heuristicIntent(q, gaz0).compare, null, q);
+  }
+  assert.deepEqual(comparedSpan("cpi vs last month"), { months: 1, phrase: "vs last month" });
+  assert.equal(comparedSpan("retail data from last month"), null); // names a period, not a comparison
+  assert.equal(parseTransform("rent compared to a year ago"), "pct_change_yoy");
+  const i = heuristicIntent("wages compared to five years ago", gaz0);
+  const spec = buildSpec(wageCube(), heuristicSelect(wageCube(), ctxFor("wages")), i);
+  assert.equal(spec.transform, "pct_change_window");
+  assert.equal(spec.chart.type, "bar"); // view.ts rejects a window change on a line chart
+  assert.equal(spec.time.preset, "5Y");
+});
+
+test("time comparison: 'food vs shelter compared to a year ago' keeps both sides and a one-year change", () => {
+  for (const q of ["food vs shelter compared to a year ago", "food vs shelter vs last year", "food versus shelter compared to a year ago in Ontario"]) {
+    const i = heuristicIntent(q, gaz0);
+    assert.deepEqual(i.compare?.map((x) => x.replace(/ in ontario$/, "")), ["food", "shelter"], `${q}: ${JSON.stringify(i.compare)}`);
+    assert.equal(i.is_comparison, true, q);
+    assert.equal(i.transform, "pct_change_yoy", q);
+  }
+  const m = heuristicIntent("food vs shelter compared to last month", gaz0);
+  assert.deepEqual(m.compare, ["food", "shelter"]);
+  assert.equal(m.transform, "pct_change_period");
+});
+
+test("verifier: a time-spent or duration ask rejects count, persons, number and dollar series; a time unit passes", () => {
+  const c = cube("45100014", "Time use", [geo(), dim(2, "Activity", "category", [member("Housework")])], { unit_families: ["count", "time"] });
+  const timeQ = "how much time do people spend on housework";
+  const intent = heuristicIntent(timeQ, gaz0);
+  const unitIssues = (v: ViewResult, q = timeQ) => verifyView(v, c, intent, q, fresh).filter((x) => x.check === "unit");
+  for (const [unit, fam] of [["Persons", "count"], ["Number", "count"], ["Number of participants", "count"], ["Dollars", "currency"], ["Dollars per year", "currency"]]) {
+    const iss = unitIssues(view([{ name: "Housework", unit, fam }]));
+    assert.ok(iss.some((x) => x.hard && /time spent asked/.test(x.text)), `${unit}: ${JSON.stringify(iss)}`);
+  }
+  assert.ok(unitIssues(view([{ name: "Commute", unit: "Persons", fam: "count" }]), "how long is the commute").some((x) => x.hard));
+  assert.deepEqual(unitIssues(view([{ name: "Housework", unit: "Hours", fam: "time" }])), []);
+  assert.deepEqual(unitIssues(view([{ name: "Housework", unit: "Average minutes per day", fam: "other" }])), []);
+  assert.deepEqual(unitIssues(view([{ name: "Housework", unit: "Hours", fam: "time" }, { name: "Participants", unit: "Persons", fam: "count" }])), []);
+  // A share of time is fine when the user asked for a share.
+  const shareQ = "percentage of time spent on housework";
+  assert.deepEqual(verifyView(view([{ name: "Housework", unit: "Percent", fam: "percent" }]), c, heuristicIntent(shareQ, gaz0), shareQ, fresh)
+    .filter((x) => x.check === "unit" && /time spent/.test(x.text)), []);
 });
 
 test("verifier: 'Food vs Shelter' needs a distinct plotted series per side", () => {

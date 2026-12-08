@@ -23,6 +23,11 @@ const SPEND_VERB = /\b(spend|spends|spending|spent)\b/g;
  * are not a duration ("over time", "full-time") are dropped first, so "spending on food over time" stays a dollar ask. */
 const NOT_DURATION = /\b(?:over|across|through) time\b|\b(?:full|part|first|real|same|any|some|at the) ?-?time\b|\btime series\b/g;
 const TIME_SPENT = /\b(?:spen[dt]\w*|devot\w*)\b[^.?!]*\b(?:time|hours?|minutes?|mins?)\b|\b(?:time|hours?|minutes?|mins?)\b[^.?!]*\bspen[dt]\w*|\bhow long\b/;
+/** A series measured in time: the time unit family, or an unclassified unit that names a duration ("Average minutes per day").
+ * "Dollars per year" or "Persons" never count as time. */
+const DURATION_UNIT = /\b(hours?|minutes?|seconds?|days?|weeks?|months?|years?|duration)\b/i;
+const timeUnit = (s: { unit_family?: string | null; unit?: string | null }) =>
+  s.unit_family === "time" || ((!s.unit_family || s.unit_family === "other") && DURATION_UNIT.test(s.unit ?? ""));
 export const timeSpentAsk = (q: string) => TIME_SPENT.test(q.toLowerCase().replace(NOT_DURATION, " "));
 
 /** Last non-null date of a series (end of period when given). */
@@ -67,8 +72,10 @@ export function verifyView(view: ViewResult, cube: CubeInfo, intent: Intent, q: 
     const countAsk = COUNT_ASK.test(lq) || /\bcount\b/.test(stat);
     const dollars = (s: string) => DOLLAR_ASK.test(s) && !NOT_DOLLARS.test(s);
     const rate = (s: string) => RATE_ASK.test(s);
-    if (timeAsk && timeSpentAsk(q) && fams.size && [...fams].every((f) => f === "currency"))
-      out.push({ check: "unit", hard: true, text: "time spent asked, chart shows dollars" });
+    // A time-spent or duration ask needs a time unit. Counts, persons and dollars are a different measure; a share of
+    // time is accepted only when the user asked for a share.
+    if (timeAsk && timeSpentAsk(q) && fams.size && !series.some(timeUnit) && !(RATE_ASK.test(lq) && [...fams].every((f) => f === "percent" || f === "rate")))
+      out.push({ check: "unit", hard: true, text: `time spent asked, chart shows ${[...fams].join("/")}` });
     else if ((dollars(lq) || dollars(stat)) && !countAsk && fams.size && !fams.has("currency") && !/\$|dollar|cents?\b/i.test(said))
       out.push({ check: "unit", hard: dollars(lq), text: `dollars asked, chart shows ${[...fams].join("/")}` });
     else if ((rate(lq) || rate(stat)) && !countAsk && fams.size && [...fams].every((f) => f === "count" || f === "currency") && !RATE_SAID.test(said))

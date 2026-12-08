@@ -6,6 +6,8 @@
  * Parity with card.py is checked by tools/card_parity.ts (character for character).
  */
 import { openSync, readSync, fstatSync, closeSync, readFileSync } from "node:fs";
+import { cleanCard } from "./enrich.ts";
+import { coordRowOk } from "./artifacts.ts";
 
 export const SEP = " | ";
 const MAX_ALIASES = 4, MAX_NOT_FOR = 3, MAX_COORDS = 4, MAX_TITLE_CHARS = 220, MAX_LABEL_CHARS = 90;
@@ -177,8 +179,8 @@ export class CardBuilder {
     for (const l of readFileSync(enrichedPath, "utf8").split("\n")) {
       if (!l.trim()) continue;
       let t: EnrichedTable | undefined;
-      try { t = JSON.parse(l) as EnrichedTable; } catch { continue; } // a bad line drops one table, not the builder
-      if (typeof t?.pid === "string") this.tables.set(t.pid, t);
+      try { t = cleanCard(JSON.parse(l)); } catch { continue; } // a bad line drops one table, not the builder
+      if (t) this.tables.set(t.pid, t);
     }
     if (!coordPath) return;
     // Byte ranges per pid (the TSV is grouped by pid). The file stays on disk; rows are decoded per table.
@@ -221,6 +223,7 @@ export class CardBuilder {
         if (!line) continue;
         const f = line.split("\t");
         // pid, dim_id, member_id, label, parent_path, dim_name, terminated, depth, is_total, ...
+        if (!coordRowOk(f)) continue; // malformed row: skipped
         c.push(makeCoord(f[5], f[3], f[4], f[6] === "1", Number.parseInt(f[7] || "0", 10), f[8] === "1", Number(f[1]), Number(f[2])));
       }
     }

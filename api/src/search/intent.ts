@@ -136,6 +136,13 @@ export function parseTime(q: string, year = CURRENT_YEAR()): { time: TimeAsk | n
       return { time: { from: String(year - n) }, explicit: true };
     }
   }
+  // "compared to five years ago": the window is exactly that span, so the change is measured from then to now.
+  const span = comparedSpan(lq);
+  if (span && spanTransform(span.months) === "pct_change_window") {
+    const n = Math.ceil(span.months / 12);
+    if ([2, 5, 10, 20].includes(n)) return { time: { preset: `${n}Y` as TimePreset }, explicit: true };
+    return { time: { from: String(year - n) }, explicit: true };
+  }
   const ago = yearsAgo(lq);
   if (ago !== null) {
     const n = Math.ceil(ago);
@@ -179,6 +186,26 @@ export function categorySides(sides: string[] | null | undefined): string[] | nu
   return s.length >= 2 && !s.some(timeOnlySide) ? s : null;
 }
 
+/**
+ * "compared to five years ago", "vs last month", "than the same quarter a year ago": the past time a value is compared
+ * against. Returns the span in months and the matched phrase (with the comparison word), or null.
+ */
+const UNIT_MONTHS: Record<string, number> = { year: 12, month: 1, quarter: 3, decade: 120 };
+const VS_TIME = /\b(?:compared (?:to|with)|vs\.?|versus|than|from|against) (?:(?:the )?same (?:time|month|quarter|period|week) )?(?:(a|an|one|\d+|[a-z]+) (year|month|quarter|decade)s? ago|(?:the )?(?:last|previous|prior) (year|month|quarter|decade))\b/;
+export function comparedSpan(q: string): { months: number; phrase: string } | null {
+  const m = fold(q).match(VS_TIME);
+  // "data from last month" names a period, not a comparison; "up from last year" and "down from 5 years ago" compare.
+  if (!m || (m[0].startsWith("from") && m[3] && m[3] !== "year")) return null;
+  const n = m[3] ? 1 : /^(a|an|one)$/.test(m[1]) ? 1 : /^\d+$/.test(m[1]) ? Number(m[1]) : NUM[m[1]] ?? 0;
+  const months = n * UNIT_MONTHS[m[3] ?? m[2]];
+  return months > 0 ? { months, phrase: m[0] } : null;
+}
+/** The transform a compared span asks for: one year is year over year, one month or quarter is the previous period,
+ * any longer span is the change over that window. */
+function spanTransform(months: number): Transform {
+  return months === 12 ? "pct_change_yoy" : months <= 3 ? "pct_change_period" : "pct_change_window";
+}
+
 export function isHistorical(t: TimeAsk | null, year = CURRENT_YEAR()): boolean {
   return Boolean(t?.to && Number(t.to.slice(0, 4)) < year - 3);
 }
@@ -188,8 +215,9 @@ export function parseTransform(q: string): Transform | null {
   if (/\b(month over month|m\/m|monthly (percent(age)? )?change|monthly growth|month-to-month|quarterly (percent(age)? )?change|quarter over quarter)\b/.test(lq)) return "pct_change_period";
   if (/\b(year over year|year-over-year|yoy|y\/y|annual (percent(age)? )?change|12-month change|inflation rate|growth rate|growth)\b/.test(lq)) return "pct_change_yoy";
   if (/\binflation\b/.test(lq) && !/\b(index|cpi level)\b/.test(lq)) return "pct_change_yoy";
-  // "up compared to a year ago", "vs last year": the change over one year.
-  if (/\b(?:compared (?:to|with)|vs\.?|versus|than|from) (?:(?:the )?same (?:time|month|quarter|period) )?(?:(?:a|one|1) year ago|(?:12|twelve) months ago|(?:the )?(?:last|previous|prior) year)\b/.test(lq)) return "pct_change_yoy";
+  // "up compared to a year ago" (one year), "vs last month" (previous period), "compared to five years ago" (the window).
+  const span = comparedSpan(lq);
+  if (span) return spanTransform(span.months);
   if (/\b(indexed|index to|rebased|cumulative)\b/.test(lq) || parseIndexBase(q).base) return "index_first";
   return null;
 }
@@ -277,7 +305,10 @@ export function heuristicIntent(q0: string, gaz: Gazetteer): Intent {
   const places = hits.map((h) => h.label);
   const { time } = parseTime(q);
   const index_base = parseIndexBase(q).base;
-  const sides = lq.split(/\s+(?:vs\.?|versus|compared (?:to|with)|against)\s+/);
+  // The time a value is compared against is not a compared category: "food vs shelter compared to a year ago" compares
+  // food and shelter, each as a change over one year.
+  const span = comparedSpan(lq);
+  const sides = (span ? lq.replace(span.phrase, " ").replace(/\s+/g, " ").trim() : lq).split(/\s+(?:vs\.?|versus|compared (?:to|with)|against)\s+/);
   let content = ` ${lq} `;
   for (const h of hits) content = content.replace(new RegExp(`(?<![a-z0-9])${h.span.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`, "g"), " ");
   content = parseIndexBase(content).rest.replace(/\b(?:indexed|rebased)\b/g, " ").replace(/\b(?:19|20)\d\d\b/g, " ").replace(/\b(by|across|each|every|all) (the )?(provinces?|cmas?|cities|regions?|territor(y|ies)|metropolitan areas?)\b/g, " ")

@@ -3,7 +3,7 @@ import { initBuilder } from "./builder.js";
 import { screenshotSpec, clearChart, drawChart } from "./chart.js";
 import { PUBLIC_ORIGIN } from "./export-layout.js";
 import { typingDemo } from "./demo.js";
-import { decodeSpec, encodeSpec, liveAngle, parts, planAngles, portableSpec, switchAngle } from "./render.js";
+import { decodeSpec, encodeSpec, liveAngle, normQ, parts, planAngles, portableSpec, switchAngle } from "./render.js";
 
 const $ = (id) => document.getElementById(id);
 const els = { q: $("q"), head: $("head"), chart: $("chart"), blank: $("blank"), rail: $("rail"), builder: $("builder"), toggle: $("builder-toggle"),
@@ -124,9 +124,20 @@ function setView(view, { push = false } = {}) {
   paint();
 }
 
+/**
+ * Typing a new question cancels the old one at once, not after the debounce: an angle switch, builder edit or plan in
+ * flight is dropped (so it can never push an entry for the old question), and the old bar is disabled.
+ */
 els.q.addEventListener("input", () => {
   clearTimeout(planTimer);
   const q = els.q.value;
+  if (normQ(q) !== normQ(state.q)) {
+    ++seq;
+    clearTimeout(viewTimer);
+    viewCtrl?.abort();
+    planCtrl?.abort();
+    retireAngles();
+  }
   planTimer = setTimeout(() => plan(q), 250);
 });
 els.q.form.addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(planTimer); plan(els.q.value, { push: true }); });
@@ -166,6 +177,7 @@ function pickAngle(i, link) {
       focusCell();
     },
     fail: (message) => { state.error = message; paint(); focusCell(); },
+    box: () => els.q.value,
   }).finally(() => link.removeAttribute("aria-busy"));
 }
 
@@ -212,7 +224,11 @@ async function postView(spec, signal) {
   return body;
 }
 
-async function runView(id = ++seq) {
+/**
+ * POST state.spec and show the view. `restore.angles` (Back/Forward) are the angles of the entry being restored: they
+ * become active only when its view lands. On failure the previous bar stays, disabled if it belongs to another question.
+ */
+async function runView(id = ++seq, restore) {
   viewCtrl?.abort();
   viewCtrl = new AbortController();
   busy(1);
@@ -222,10 +238,12 @@ async function runView(id = ++seq) {
   } catch (e) {
     if (e.name === "AbortError" || id !== seq) return;
     state.error = e.message; // the last good chart stays; the error shows in the header band
+    if (restore && state.angles && normQ(state.angles.q) !== normQ(state.q)) retireAngles();
     return paint();
   } finally { busy(-1); }
   if (id !== seq) return;
   state.error = null;
+  if (restore) state.angles = restore.angles;
   setView(body);
 }
 
@@ -254,18 +272,31 @@ els.toggle.addEventListener("click", () => setBuilder(els.builder.hidden));
 els.builder.addEventListener("builder-close", () => setBuilder(false));
 document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !els.builder.hidden) setBuilder(false, document.activeElement !== els.q); });
 
-/** Back/forward: an entry with `s` re-runs exactly that spec (no planner); one with only `q` plans again. */
+/**
+ * Back/forward: an entry with `s` re-runs exactly that spec (no planner); one with only `q` plans again. A queued
+ * builder edit or plan is cancelled at once. The entry's angles become active only when its view lands.
+ */
 window.addEventListener("popstate", () => {
+  clearTimeout(planTimer);
+  clearTimeout(viewTimer);
+  planCtrl?.abort();
   const p = new URLSearchParams(location.search);
   const s = p.get("s");
   els.q.value = p.get("q") ?? "";
   state.q = els.q.value;
-  state.angles = history.state?.angles ?? null;
+  const angles = history.state?.angles ?? null;
   if (!s) { state.plan = null; return plan(els.q.value); }
-  try { state.spec = decodeSpec(s); } catch { state.error = "The chart link is damaged."; return paint(); }
+  const id = ++seq;
+  viewCtrl?.abort();
+  try { state.spec = decodeSpec(s); } catch {
+    state.error = "The chart link is damaged.";
+    if (state.angles && normQ(state.angles.q) !== normQ(state.q)) retireAngles();
+    return paint();
+  }
   state.plan = null; // the planner's steps and alternatives belonged to another entry
   state.edited = true;
-  runView();
+  state.pending = false;
+  runView(id, { angles });
 });
 
 // ---------------------------------------------------------------- detail popovers (Table, Notes, Download, Cite, API), copy

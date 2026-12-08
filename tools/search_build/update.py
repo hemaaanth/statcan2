@@ -23,7 +23,7 @@ runs cannot publish out of order. --lock-timeout S waits at most S seconds (defa
 Usage: update.py --catalog catalog.duckdb --live DIR [--seed DIR] [--simulate-changed N] [--keep N] [--lock-timeout S] [--dry-run]
 Env: STATCAN_EMBED_MODEL_DIR (bge-small ONNX), OPENAI_API_KEY or STATCAN_ENV_FILE (only when tables changed).
 """
-import asyncio, datetime, fcntl, hashlib, json, os, random, shutil, struct, subprocess, sys, time
+import asyncio, datetime, fcntl, hashlib, json, os, random, re, shutil, struct, subprocess, sys, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENGINE = os.path.join(os.path.dirname(os.path.dirname(HERE)), "api")  # repo/api (embedder + vector format)
@@ -71,6 +71,9 @@ def vector_pids(path):
     return set(h["pids"])
 
 
+DIGITS = re.compile(r"[0-9]+")
+
+
 def check_generation(gen, pids, with_members, retired=(), min_coverage=None):
     """The completeness gate: returns (ok, report). Nothing here trusts a file it did not parse."""
     min_coverage = float(os.environ.get("STATCAN_MIN_COORD_COVERAGE", 0.95)) if min_coverage is None else min_coverage
@@ -106,8 +109,12 @@ def check_generation(gen, pids, with_members, retired=(), min_coverage=None):
     coord = set()
     with open(os.path.join(gen, "coord_index.tsv")) as f:
         for i, line in enumerate(f, 1):
+            if not line.strip(): continue
             parts = line.rstrip("\n").split("\t")
             if len(parts) < 9: bad(f"coord_index.tsv: line {i} has {len(parts)} fields, want 9 or more"); break
+            # Same rule as coordRowOk in api/src/search/artifacts.ts: a pid, integer dim_id and member_id, a label.
+            if not (parts[0] and DIGITS.fullmatch(parts[1]) and DIGITS.fullmatch(parts[2]) and parts[3].strip()):
+                bad(f"coord_index.tsv: line {i} needs a pid, integer dim_id and member_id, and a label"); break
             coord.add(parts[0])
     pids, with_members = set(pids), set(with_members)
     cov = len(with_members & coord) / len(with_members) if with_members else 1.0

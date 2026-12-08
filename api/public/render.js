@@ -366,7 +366,7 @@ export function planAngles(plan, view) {
   return null;
 }
 
-const normQ = (s) => String(s ?? "").trim().replace(/\s+/g, " ");
+export const normQ = (s) => String(s ?? "").trim().replace(/\s+/g, " ");
 
 /**
  * The angle a click names, or null when the click is stale: the bar belongs to another question than the one on screen
@@ -382,21 +382,24 @@ export function liveAngle(angles, i, q, box) {
 /**
  * Show angle `i` of `angles`: fetch first, commit after. Nothing on screen changes (chart, active angle, URL) until
  * `post` returns the view; then `angles.active` moves and `commit(view, spec)` runs. `begin()` returns a sequence id and
- * `current(id)` is false once a newer plan, edit or switch started, so a late answer is dropped. On failure only
- * `fail(message)` runs; the previous chart, active angle and URL stay. Returns "ok", "failed", "dropped" or "stale".
+ * `current(id)` is false once a newer plan, edit or switch started, so a late answer is dropped. `box()`, when given,
+ * reads the search box: once it no longer holds the angles' question the user has started a new one, so the answer is
+ * dropped (no commit, no history entry for the old question). On failure only `fail(message)` runs; the previous chart,
+ * active angle and URL stay. Returns "ok", "failed", "dropped" or "stale".
  */
-export async function switchAngle(angles, i, { post, begin, current, commit, fail }) {
+export async function switchAngle(angles, i, { post, begin, current, commit, fail, box }) {
   const a = angles?.items[i];
   if (!a) return "stale";
   const spec = portableSpec(a.spec);
   const id = begin();
   let view;
+  const live = () => current(id) && (box == null || normQ(box()) === normQ(angles.q));
   try { view = await post(spec); } catch (e) {
-    if (e?.name === "AbortError" || !current(id)) return "dropped";
+    if (e?.name === "AbortError" || !live()) return "dropped";
     fail(e?.message || "This chart could not be drawn.");
     return "failed";
   }
-  if (!current(id)) return "dropped";
+  if (!live()) return "dropped";
   angles.active = i;
   commit(view, spec);
   return "ok";
