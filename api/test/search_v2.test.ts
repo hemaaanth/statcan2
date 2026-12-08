@@ -24,7 +24,7 @@ import { getCatalog } from "../src/search/catalog.ts";
 import { parseId } from "../src/search/idroute.ts";
 import { intEnv, MEMBERS_CALLS, mergeBind, sameCompare, sameGeo, searchPlan, visibleKey } from "../src/search/engine.ts";
 import { timeSpentAsk, verifyView } from "../src/search/verify.ts";
-import { unaskedPick } from "../src/search/members.ts";
+import { latestPeriodStart, unaskedPick } from "../src/search/members.ts";
 import type { Coord } from "../src/search/memindex.ts";
 import { tokens } from "../src/search/text.ts";
 import { conceptsLoaded } from "../src/planner.ts";
@@ -898,6 +898,16 @@ test("time comparison: 'N months ago' counts back from the table's latest period
   const q2 = heuristicIntent("sales compared to two quarters ago", gaz0);
   assert.deepEqual(buildSpec({ ...oct, frequency: "Quarterly", period_max: "2026-07-01" }, heuristicSelect(oct, ctxFor("sales")), q2).time, { from: "2026-01" });
   assert.deepEqual(buildSpec({ ...oct, period_max: null }, heuristicSelect(oct, ctxFor("cpi")), two).time, { from: "2026-10" }, "no period_max: the clock");
+  // Production metadata: period_max is the END of the last period; the window counts back from that period's start.
+  const qEnd = { ...oct, frequency: "Quarterly", period_max: "2026-09-30" };
+  assert.deepEqual(buildSpec(qEnd, heuristicSelect(qEnd, ctxFor("sales")), q2).time, { from: "2026-01" }, "Q3 ends 2026-09-30: Q1 (2026-01-01) -> Q3");
+  for (const [frequency, period_max, start] of [["Quarterly", "2026-09-30", "2026-07"], ["Annual", "2025-12-31", "2025-01"],
+    ["Annual (fiscal year)", "2025-03-31", "2024-04"], ["Semi-annual", "2026-06-30", "2026-01"], ["Monthly", "2026-10-31", "2026-10"],
+    ["Every 2 years", "2025-12-31", "2024-01"], ["Daily", "2026-10-15", "2026-10"], ["Quarterly", "2026-07-01", "2026-07"],
+    ["Occasional", "2026-03-31", "2026-03"]] as const)
+    assert.equal(latestPeriodStart({ frequency, period_max }), start, `${frequency} ${period_max}`);
+  const oneYearEnd = { ...oct, frequency: "Monthly", period_max: "2026-10-31" };
+  assert.deepEqual(buildSpec(oneYearEnd, heuristicSelect(oneYearEnd, ctxFor("cpi")), two).time, { from: "2026-08" });
   // Two tables: the later latest period anchors the window.
   const sep = { ...oct, pid: "18100006", period_max: "2026-09-01" };
   assert.deepEqual(buildSpec(sep, heuristicSelect(sep, ctxFor("cpi")), two, [{ cube: oct, sel: heuristicSelect(oct, ctxFor("cpi")) }]).time, { from: "2026-08" });

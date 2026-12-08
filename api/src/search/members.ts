@@ -601,8 +601,32 @@ export async function selectMembers(cube: CubeInfo, ctx: MemberContext, signal?:
 
 // ---------------------------------------------------------------- spec
 
-/** The view window. A relative `ago` start counts back from `latest` (the table's period_max); the wall clock is used only
- * when the table has no period_max. */
+/** Months in one period of a table's frequency ("Quarterly" 3, "Semi-annual" 6, "Every 2 years" 24); 1 when unknown. */
+function periodMonths(frequency: string | null): number {
+  const f = (frequency ?? "").toLowerCase();
+  const every = /every (\d+) years?/.exec(f);
+  if (every) return 12 * Number(every[1]);
+  if (/semi|biannual|half/.test(f)) return 6;
+  if (/quarter/.test(f)) return 3;
+  if (/annual|yearly/.test(f)) return 12;
+  return 1;
+}
+
+/**
+ * Start of a table's latest period, as "YYYY-MM". period_max is the END of the last period (a quarter ending 2026-09-30
+ * started 2026-07), while view.ts filters by period START, so a window counted back from the end would miss a period.
+ * A date that is not a month end (already a start, or daily data) is kept as is.
+ */
+export function latestPeriodStart(cube: Pick<CubeInfo, "period_max" | "frequency">): string | undefined {
+  const d = cube.period_max;
+  if (!d || !/^\d{4}-\d{2}/.test(d)) return undefined;
+  const y = Number(d.slice(0, 4)), m = Number(d.slice(5, 7)), day = Number(d.slice(8, 10));
+  const monthEnd = day > 0 && day === new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return monthsBefore(d, monthEnd ? periodMonths(cube.frequency) - 1 : 0);
+}
+
+/** The view window. A relative `ago` start counts back from `latest` (the start of the table's latest period); the wall
+ * clock is used only when the table has no period_max. */
 export function timeWindow(intent: Intent, latest?: string | null): TimeWindow {
   const t = intent.time;
   const w: TimeWindow = {};
@@ -679,7 +703,7 @@ export function buildSpec(cube: CubeInfo, sel: Selection, intent: Intent, more: 
   }
   // A change over a window is one value per series: it is drawn as bars.
   const chart: ChartType = intent.chart_type === "bar" || cube.kind === "snapshot" || transform === "pct_change_window" ? "bar" : "line";
-  const spec: ViewSpec = { v: 1, layers: [layerOf(cube, sel), ...more.map((x) => layerOf(x.cube, x.sel))], time: timeWindow(intent, all.map((c) => c.period_max ?? "").sort().at(-1)), transform,
+  const spec: ViewSpec = { v: 1, layers: [layerOf(cube, sel), ...more.map((x) => layerOf(x.cube, x.sel))], time: timeWindow(intent, all.map((c) => latestPeriodStart(c) ?? "").sort().at(-1)), transform,
     chart: { type: chart } };
   if (intent.index_base && transform === "index_first") spec.index_base = intent.index_base;
   return spec;
