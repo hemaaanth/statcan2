@@ -389,3 +389,61 @@ test("editing the shown question and back again before it plans re-enables its a
   assert.deepEqual(errors, []);
   await page.close();
 });
+
+test("typing and undoing during a Back restore re-runs the Back chart: no older angle revived, the URL matches the screen", async (t) => {
+  if (!browser) return t.skip(why);
+  let gate: Promise<void> | null = null;
+  const { page, posts, plans, errors } = await open(async (s, r) => { if (gate) await gate; await r.fulfill({ json: fakeView(s) }).catch(() => {}); });
+  await page.click('.angles a[data-angle-idx="1"]');
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="1"]');
+  let release!: () => void;
+  gate = new Promise<void>((r) => { release = r; });
+  const n = posts.length, p0 = plans.length;
+  await page.goBack(); // restores angle 0; its /view is held
+  await page.waitForFunction(() => document.body.classList.contains("loading"));
+  const backUrl = new URL(page.url()).search;
+  await page.press("#q", "End");
+  await page.keyboard.type("x"); // aborts the restore
+  await page.keyboard.press("Backspace");
+  const mid = await page.evaluate(() => ({
+    live: [...document.querySelectorAll(".angles a[data-angle-idx]")].filter((a) => a.getAttribute("aria-disabled") !== "true").length,
+    typing: document.body.classList.contains("typing"), loading: document.body.classList.contains("loading") }));
+  assert.deepEqual(mid, { live: 0, typing: false, loading: true }, "the pre-Back bar stays disabled while the Back chart runs again");
+  assert.equal(posts.length, n + 2, "the restore, then the same spec again on undo");
+  assert.equal(posts.at(-1)!.layers[0].pid, PIDS[0]);
+  release(); gate = null;
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="0"]:not([aria-disabled])');
+  assert.equal(new URL(page.url()).search, backUrl, "the URL still names the chart on screen");
+  assert.ok(new URL(page.url()).searchParams.has("s"));
+  await page.waitForTimeout(1000);
+  assert.equal(plans.length, p0, "no plan");
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test("editing back to any settled answer (one chart, need_more, no_match) plans nothing and drops the Enter ↵ hint", async (t) => {
+  if (!browser) return t.skip(why);
+  const solo = (q: string) => ({ ...planFor(q), alternatives: [] });
+  const answer = (q: string) => q === "us jobs" ? noMatch(q) : q === "milk" ? needMore(q) : solo(q);
+  const { page, plans, errors } = await open(ok, { plan: answer, wait: 'body[data-status="ok"]' });
+  for (const [q, status] of [["inflation", "ok"], ["milk", "need_more"], ["us jobs", "no_match"]]) {
+    if (q !== "inflation") {
+      await page.fill("#q", q);
+      await page.press("#q", "Enter");
+      await page.waitForFunction((st) => document.body.dataset.status === st && !document.body.classList.contains("loading"), status);
+    }
+    const n = plans.length;
+    await page.press("#q", "End");
+    await page.keyboard.type("s");
+    assert.ok(await hasClass(page, "typing"), `typing "${q}s"`);
+    await page.keyboard.press("Backspace");
+    assert.ok(!(await hasClass(page, "typing")), `back on "${q}": no Enter ↵`);
+    assert.ok(!(await shown(page, ".ask-hint")));
+    await page.waitForTimeout(1000);
+    assert.equal(plans.length, n, `back on "${q}": nothing planned`);
+    assert.equal(await page.evaluate(() => document.body.dataset.status), status);
+    if (status === "need_more") assert.equal(await page.locator('.angle-list a[aria-disabled="true"]').count(), 0, "picker rows live again");
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
+});

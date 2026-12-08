@@ -91,6 +91,7 @@ async function plan(q, { push = false } = {}) {
   clearTimeout(viewTimer);
   const id = ++seq;
   cancelTyping();
+  settledQ = ahead = null;
   state.q = q;
   state.edited = false;
   state.pending = false;
@@ -124,6 +125,14 @@ async function plan(q, { push = false } = {}) {
 
 /** Angles retired by typing alone, kept so they come back if the box returns to the shown question (reviveAngles). */
 let retired = null;
+/** The question whose answer (a chart, need_more or no_match) is on screen and in the URL; set by setView, dropped by plan. */
+let settledQ = null;
+/**
+ * The URL already names `state.spec` but its view has not landed: a Back/Forward restore (`restore` = that entry's
+ * angles) or a builder edit. Typing aborts that view; editing back to the question re-runs it, so the screen catches up
+ * with the URL. Cleared when a view lands (setView) or a plan starts.
+ */
+let ahead = null;
 /**
  * The bar on screen belongs to the previous question: drop it from state and disable its links until the new plan
  * paints, so a click on it can neither cancel this search nor pair the new `q` with the old question's chart.
@@ -135,16 +144,15 @@ function retireAngles({ undo = false } = {}) {
 }
 
 /**
- * The box is back on the question on screen (typing "aid", then backspacing to "ai") and nothing else ran meanwhile:
- * the retired bar is live again. A plan, Back or new angles drop the retired bar, so it can never pair with another chart.
+ * The box is back on the settled question on screen (typing "aid", then backspacing to "ai"): the retired bar is live
+ * again. A plan, Back or new angles drop the retired bar, so it can never pair with another chart.
  */
 function reviveAngles() {
-  if (retired && !state.angles && !inflight.plan && normQ(retired.q) === normQ(state.q)) {
+  if (retired && !state.angles && normQ(retired.q) === normQ(state.q)) {
     state.angles = retired;
     for (const a of document.querySelectorAll('a[data-angle-idx][aria-disabled="true"]')) { a.removeAttribute("aria-disabled"); a.removeAttribute("tabindex"); }
   }
   retired = null;
-  return Boolean(state.angles) && normQ(state.angles.q) === normQ(state.q);
 }
 
 /** A pending typed plan is dropped (Back, Enter, an angle switch, a builder edit): its "Enter ↵" hint goes with it. */
@@ -155,6 +163,8 @@ function cancelTyping() {
 
 /** A new chart (or none): show it and write its resolved spec into the current history entry (a new one if `push`). */
 function setView(view, { push = false } = {}) {
+  settledQ = state.q;
+  ahead = null;
   state.view = view;
   state.pending = false;
   // The builder edits this spec and posts it back, so it must be one the server accepts (no empty `in`).
@@ -184,11 +194,18 @@ els.q.addEventListener("input", () => {
     planCtrl?.abort();
     if (state.angles) retireAngles({ undo: true });
   }
-  // Back on the question being shown (or being planned): nothing to plan again.
-  const settled = !changed && (inflight.plan > 0 || reviveAngles());
-  const pending = Boolean(q.trim()) && !settled;
-  document.body.classList.toggle("typing", pending);
   if (!q.trim()) return plan(q);
+  if (!changed && ahead) {
+    // Back on a question whose Back/Forward or builder view the typing aborted: run it again, never revive older angles.
+    cancelTyping();
+    retired = null;
+    return runView(++seq, ahead.restore);
+  }
+  // Back on the question being shown, any answer (or being planned): nothing to plan again.
+  const settled = !changed && (inflight.plan > 0 || (settledQ !== null && normQ(settledQ) === normQ(state.q)));
+  if (settled) reviveAngles();
+  const pending = !settled;
+  document.body.classList.toggle("typing", pending);
   if (pending && q.trim().length >= PLAN_MIN_CHARS) planTimer = setTimeout(() => plan(q), PLAN_DEBOUNCE_MS);
 });
 els.q.form.addEventListener("submit", (e) => { e.preventDefault(); cancelTyping(); plan(els.q.value, { push: true }); });
@@ -332,6 +349,7 @@ function onSpec(spec) {
   state.edited = true;
   state.pending = true;
   history.pushState(hist(), "", url());
+  ahead = { restore: undefined };
   clearTimeout(viewTimer);
   const id = ++seq;
   viewTimer = setTimeout(() => runView(id), 200);
@@ -357,6 +375,7 @@ document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !els.bui
 window.addEventListener("popstate", () => {
   cancelTyping();
   retired = null;
+  settledQ = ahead = null;
   clearTimeout(viewTimer);
   planCtrl?.abort();
   const p = new URLSearchParams(location.search);
@@ -375,7 +394,8 @@ window.addEventListener("popstate", () => {
   state.plan = null; // the planner's steps and alternatives belonged to another entry
   state.edited = true;
   state.pending = false;
-  runView(id, { angles });
+  ahead = { restore: { angles } };
+  runView(id, ahead.restore);
 });
 
 // ---------------------------------------------------------------- detail popovers (Table, Notes, Download, Cite, API), copy
