@@ -113,7 +113,7 @@ function appPage(state: AppState, meta: PageMeta) {
 <script src="${HIGHCHARTS.src}" integrity="${HIGHCHARTS.integrity}" crossorigin="anonymous" defer></script><script type="module" src="${ASSETS}/app.js"></script></head>
 <body class="app-body" data-status="${p.status}">
 <header class="topbar app-top">${logo()}
-  <form class="ask" method="get" action="/" role="search"><span class="prompt">›</span><input id="q" name="q" value="${state.q}" placeholder="What do you want to understand?" aria-label="What do you want to understand?" autocomplete="off" spellcheck="false"><div class="progress" aria-hidden="true"></div></form>
+  <form class="ask" method="get" action="/" role="search"><span class="prompt">›</span><input id="q" name="q" value="${state.q}" placeholder="What do you want to understand?" aria-label="What do you want to understand?" autocomplete="off" spellcheck="false"><span class="ask-hint" aria-hidden="true">Enter ↵</span><span class="ask-status" role="status" aria-live="polite"><i class="ask-dot" aria-hidden="true"></i><span id="ask-status-text"></span></span><div class="progress" aria-hidden="true"></div></form>
   <nav><a href="/about">About</a><a href="/api">API</a><a href="/mcp">MCP</a>${DONATE}</nav>
 </header>
 <main class="app">
@@ -121,7 +121,7 @@ function appPage(state: AppState, meta: PageMeta) {
     <div class="screen">
     <section class="view-head"><div id="head">${raw(p.head)}</div>
       <button type="button" id="builder-toggle" class="btn" aria-expanded="false" aria-controls="builder"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12M5 2.5v3M11 6.5v3M7 10.5v3"/></svg>Chart builder</button></section>
-    <div class="stage"><div id="chart" class="chart-box"></div><div id="blank" class="blank" ${p.blank ? "" : "hidden"} aria-live="polite">${raw(p.blank)}</div></div>
+    <div class="stage"><div id="chart" class="chart-box"></div><div id="blank" class="blank" ${p.blank ? "" : "hidden"} aria-live="polite">${raw(p.blank)}</div><div class="searching-state" aria-hidden="true"><p class="blank-msg">Searching Statistics Canada…</p></div></div>
     <nav id="rail" class="rail" aria-label="Chart details">${TABS.map(([k, l]) => html`<a href="#p-${k}" data-tab="${k}" role="button" aria-expanded="false" aria-controls="p-${k}">${l}<span class="count">${count(k)}</span></a>`)}
       <span class="rail-acts"><button type="button" class="act" id="act-png" title="Download a PNG of this chart"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 5h2.5l1-1.5h5l1 1.5H14v8H2z"/><circle cx="8" cy="8.75" r="2.25"/></svg>Screenshot</button><button type="button" class="act primary" id="act-share" title="Copy a link to this exact chart"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M8 2v8M5 5l3-3 3 3M3 9v5h10V9"/></svg>Share</button></span>
       <a class="rail-note" href="/about">Independent. Not affiliated with Statistics Canada.</a></nav>
@@ -337,7 +337,13 @@ Independent. Not affiliated with Statistics Canada. Values stay as published. ${
       state.edited = true;
       try { state.spec = decodeSpec(s); } catch { state.error = "The chart link is damaged."; }
     } else if (q.trim()) {
-      state.plan = await planQuery(db, q, { view: true, origin, signal: c.req.raw.signal });
+      // A broken search build or a planner bug must not make the page a 500: show the no_match refusal instead.
+      state.plan = await planQuery(db, q, { view: true, origin, signal: c.req.raw.signal }).catch((error) => {
+        if (c.req.raw.signal.aborted) throw error;
+        console.log(`page plan failed: ${error instanceof Error ? error.name : "error"}`);
+        return { status: "no_match" as const, q, alternatives: [], steps: [], planner: "heuristic" as const, ms: 0,
+          build_id: db.manifest.build_id, normalized_build_id: db.normalized.build_id };
+      });
       state.spec = state.plan.spec ?? null;
       state.view = state.plan.view ?? null;
     }

@@ -5,16 +5,26 @@ import { askJev, choice, probability, type Answers, type Questions } from "./jev
 import { regions, type Region } from "./regions.ts";
 import { ADDITIVE_FAMILIES, SPEC_VERSION, ViewSpec, type CubeDimension, type CubeInfo, type CubeMember, type DimensionSel, type MemberSel, type PlanResult, type PlanStep, type TimeWindow, type Transform, type ChartType } from "./spec.ts";
 import { runView, type ViewOutcome } from "./view.ts";
+import { publicOrigin } from "./config.ts";
+import { dbBackend, type SearchBackend } from "./search/backend.ts";
+import { searchPlan, type EngineResult } from "./search/engine.ts";
 
 type GroupTarget = { label: string; region?: Region; place?: string };
 type Cues = { time: TimeWindow; relativeMonths?: number; geography: string; places: string[]; concepts: string[]; groups?: GroupTarget[]; groupTerms?: string[]; byRegion?: boolean; physiographic?: Region; transform?: Transform; indexBase?: string; chart?: ChartType; requestedChart?: ChartType | "pie" | "table"; horizontal?: boolean; fullHistory: boolean; range: boolean; latest: boolean };
 type Candidate = { cube: CubeInfo; titleScore: number; active: boolean; semantic?: boolean };
 type CatalogConcept = { id: string; label: string; description: string; pids: string[] };
-const CONCEPTS: CatalogConcept[] = readFileSync(new URL("../../data/ref/concepts.csv", import.meta.url), "utf8").trim().split("\n").slice(1)
-  .map((line) => {
-    const [id, label, description, pids] = line.split(",");
-    return { id: id!, label: label!, description: description!, pids: pids!.split(";") };
-  });
+/** The legacy planner's hand concept list. Read on first use by the legacy path only: search v2 never loads concepts.csv. */
+let conceptList: CatalogConcept[] | undefined;
+export const CONCEPTS_URL = new URL("../../data/ref/concepts.csv", import.meta.url);
+function concepts(): CatalogConcept[] {
+  return conceptList ??= readFileSync(CONCEPTS_URL, "utf8").trim().split("\n").slice(1)
+    .map((line) => {
+      const [id, label, description, pids] = line.split(",");
+      return { id: id!, label: label!, description: description!, pids: pids!.split(";") };
+    });
+}
+/** True once the legacy concept list was read (tests: search v2 must leave it false). */
+export const conceptsLoaded = () => conceptList !== undefined;
 const STOP: Record<string, true> = Object.fromEntries("a an the is are what how of in on for to by with and or vs versus over since from past last this show me compare compared cost data chart rate".split(" ").map((w) => [w, true]));
 const WORK_TRAVEL = /\b(?:get|go|travel)(?:s|ing)?\s+to\s+(?:(?:their|the|your|our)\s+)?(?:work|jobs?)\b/i;
 const CAR_SALES = /\b(?:car|automobile|motor vehicle)s?\s+sales?\b/i;
@@ -62,18 +72,24 @@ const PLACE_PATTERNS = Object.entries(PLACES).sort(([a], [b]) => b.length - a.le
 const GEOGRAPHY_WORDS = new Set([...Object.keys(PLACES),
   ...regions.flatMap((region) => [region.label, ...region.aliases])]
   .flatMap((label) => label.toLowerCase().match(/\p{L}+/gu) ?? []).filter((word) => word.length >= 5));
-const KNOWN_WORDS = [...new Set([...GEOGRAPHY_WORDS, "years", "months",
-  ...CONCEPTS.flatMap((concept) => concept.label.toLowerCase().match(/\p{L}+/gu) ?? [])])]
-  .filter((word) => word.length >= 5);
-const KNOWN_WORD_SET = new Set(KNOWN_WORDS);
+let knownWords: { list: string[]; set: Set<string> } | undefined;
+function known() {
+  if (!knownWords) {
+    const list = [...new Set([...GEOGRAPHY_WORDS, "years", "months",
+      ...concepts().flatMap((concept) => concept.label.toLowerCase().match(/\p{L}+/gu) ?? [])])]
+      .filter((word) => word.length >= 5);
+    knownWords = { list, set: new Set(list) };
+  }
+  return knownWords;
+}
 function normalizeKnownWords(q: string): string {
   return q.replace(/\p{L}{5,}/gu, (written) => {
     const word = written.toLowerCase();
-    if (KNOWN_WORD_SET.has(word)) return written;
+    if (known().set.has(word)) return written;
     let closest: string | undefined;
     let distance = 3;
     let tied = false;
-    for (const name of KNOWN_WORDS) {
+    for (const name of known().list) {
       const limit = GEOGRAPHY_WORDS.has(name) && word.length >= 7 ? 2 : 1;
       if (Math.abs(name.length - word.length) > limit) continue;
       // A misspelled place keeps its last letter, except a garbled plural (territoriez). Another real name
@@ -584,10 +600,10 @@ function matches(label: string, q: string): number {
 
 function conceptQuestion(): Questions {
   return { concept: { type: "choice", instructions: "Choose the single closest statistical concept to the primary subject of the user's request. Descriptions explain coverage; a comparison can use one concept whose table contains both categories. Choose none for unrelated requests.",
-    criteria: Object.fromEntries([...CONCEPTS.map(({ id, label, description }) => [id, { description: `${label}: ${description}` }]), ["none", { description: "No relevant statistical concept." }]]) } };
+    criteria: Object.fromEntries([...concepts().map(({ id, label, description }) => [id, { description: `${label}: ${description}` }]), ["none", { description: "No relevant statistical concept." }]]) } };
 }
 function lexicalConcept(part: string, censusOnly = false): CatalogConcept | undefined {
-  const eligible = CONCEPTS.filter((concept) => !censusOnly || concept.id.startsWith("census_"));
+  const eligible = concepts().filter((concept) => !censusOnly || concept.id.startsWith("census_"));
   const score = (concept: CatalogConcept, phrase: string) =>
     matches(concept.label, phrase) * 2 + matches(concept.description, phrase);
   let best: CatalogConcept | undefined;
@@ -694,7 +710,7 @@ async function candidates(db: Db, q: string, cues: Cues, concept?: CatalogConcep
     if (!old || score > old.score) ranked.set(pid, { row, score });
   }
   const related = concept && cues.geography !== "one"
-    ? CONCEPTS.filter((other) => other !== concept && matches(other.label, concept.label) >= 2).slice(0, 3) : [];
+    ? concepts().filter((other) => other !== concept && matches(other.label, concept.label) >= 2).slice(0, 3) : [];
   const preferred = [...new Set([...(concept?.pids ?? []), ...parts.flatMap((part) => part?.pids ?? []),
     ...related.flatMap((entry) => entry.pids), ...semantic])].filter((pid) => db.info.get(pid)?.queryable);
   const ordered = [
@@ -743,7 +759,7 @@ async function candidates(db: Db, q: string, cues: Cues, concept?: CatalogConcep
   }] : []);
 }
 
-export async function semanticTablePids(db: Db, q: string, signal?: AbortSignal): Promise<string[]> {
+export async function semanticTablePids(db: Db, q: string, signal?: AbortSignal, limit = 12): Promise<string[]> {
   const index = process.env.STATCAN_EMBEDDINGS;
   const key = process.env.OPENAI_API_KEY;
   if (!index || !key) return [];
@@ -766,7 +782,7 @@ export async function semanticTablePids(db: Db, q: string, signal?: AbortSignal)
     throw new Error("Invalid embedding response");
   // Values are validated finite numbers before interpolation; DuckDB's Node binder cannot bind FLOAT[].
   const rows = await db.query(`SELECT pid, list_cosine_similarity(embedding, [${vector.join(",")}]::FLOAT[]) AS score
-    FROM read_parquet($1) ORDER BY score DESC LIMIT 12`, [index]);
+    FROM read_parquet($1) ORDER BY score DESC LIMIT ${Math.max(1, Math.min(200, Math.floor(limit)))}`, [index]);
   // shortcut: two-character queries need one strong semantic match; calibrate this threshold on a larger query set.
   if (q.trim().length <= 2 && Number(rows[0]?.score ?? 0) < 0.3) return [];
   return rows.map((row) => String(row.pid));
@@ -1025,10 +1041,14 @@ async function dimensions(cube: CubeInfo, q: string, cues: Cues, signal?: AbortS
   return { dims, steps };
 }
 
+/** Views the search engine already validated for its own spec (built with the public origin): reused, not re-run. */
+const validatedViews = new WeakMap<PlanResult, ViewOutcome>();
+
 async function attachView(db: Db, result: PlanResult, origin?: string): Promise<PlanResult> {
   if (!result.spec) return result;
   try {
-    const outcome = await runView(db, result.spec, { origin });
+    const reuse = !origin || origin.replace(/\/+$/, "") === publicOrigin() ? validatedViews.get(result) : undefined;
+    const outcome = reuse ?? await runView(db, result.spec, { origin });
     if (outcome.kind === "ok") return { ...result, view: { ...outcome.result, warnings: [
       ...outcome.result.warnings, ...result.steps.filter((s) => s.question === "member_not_found")
         .map((s) => ({ code: "member_not_found" as const, message: s.answer })),
@@ -1133,13 +1153,13 @@ async function produce(db: Db, input: string, signal?: AbortSignal): Promise<Pla
     const answers = await askJev(cues.places.length === 1 && !cues.range
       ? { q, topic, places: cues.places } : { q: topic }, conceptQuestion(), signal);
     const chosen = choice(answers, "concept");
-    concept = CONCEPTS.find((entry) => entry.id === chosen.value);
+    concept = concepts().find((entry) => entry.id === chosen.value);
     const headlineGrowth = /\b(?:growth|grow|grew|grown)\b/i.test(q) &&
       !/\b(?:components?|drivers?|sources?|births?|deaths?|migration|immigrants?)\b/i.test(q);
     if (headlineGrowth && /\bpopulation\b/i.test(q))
-      concept = CONCEPTS.find((entry) => entry.id === "population_growth_rate");
+      concept = concepts().find((entry) => entry.id === "population_growth_rate");
     else if (headlineGrowth && /\b(?:gdp|gross domestic product)\b/i.test(q))
-      concept = CONCEPTS.find((entry) => entry.id === "gdp_growth_rate");
+      concept = concepts().find((entry) => entry.id === "gdp_growth_rate");
     if (concept?.id.startsWith("census_") && !/\bcensus\b/i.test(q)) {
       const alternative = lexicalConcept(topic);
       const alternativeScore = alternative ? titleScore(alternative.label, topic) : 0;
@@ -1177,7 +1197,7 @@ async function produce(db: Db, input: string, signal?: AbortSignal): Promise<Pla
     : CAR_SALES.test(topic) && !/\b(?:dealers?|retail|industr(?:y|ies)|stores?)\b/i.test(topic) ? "vehicle_sales"
       : language ? languageConcept : undefined;
   if (override && concept?.id !== override) {
-    concept = CONCEPTS.find((entry) => entry.id === override);
+    concept = concepts().find((entry) => entry.id === override);
     const recorded = steps.find((entry) => entry.question === "concept");
     if (recorded) { recorded.answer = override; recorded.source = "rule"; recorded.confidence = null; }
   }
@@ -1209,7 +1229,7 @@ async function produce(db: Db, input: string, signal?: AbortSignal): Promise<Pla
       if (fallback) return fallback;
       try {
         const answer = choice(await askJev({ q, segment: cues.concepts[index], primaryConcept: concept?.id }, questions, signal), "concept");
-        return CONCEPTS.find((entry) => entry.id === answer.value) ?? fallback;
+        return concepts().find((entry) => entry.id === answer.value) ?? fallback;
       } catch (error) {
         if (signal?.aborted) throw error;
         return fallback;
@@ -1811,6 +1831,26 @@ async function produce(db: Db, input: string, signal?: AbortSignal): Promise<Pla
   return result("ok", planner, spec, alternatives, substitutedReason);
 }
 
+/** `STATCAN_PLANNER=legacy` keeps the concept/Jev planner; the default is search v2 (OpenAI when keyed, heuristic offline). */
+export const useLegacyPlanner = () => process.env.STATCAN_PLANNER === "legacy";
+const backends = new WeakMap<Db, SearchBackend>();
+
+/** Search v2 backend over the build: the parquet OpenAI embeddings are the semantic fallback when the local index is missing. */
+export function searchBackend(db: Db): SearchBackend {
+  let b = backends.get(db);
+  if (!b) { b = dbBackend(db); backends.set(db, b); }
+  return b;
+}
+
+async function produceV2(db: Db, input: string, signal?: AbortSignal): Promise<PlanResult> {
+  const r: EngineResult = await searchPlan(searchBackend(db), input, {
+    signal, extra: (phrase, k) => semanticTablePids(db, phrase, signal, k),
+  });
+  const { checked, usage: _usage, alternativeViews: _altViews, trace: _trace, ...plan } = r;
+  if (checked && plan.spec) validatedViews.set(plan, { kind: "ok", result: checked });
+  return plan;
+}
+
 /** Concurrent callers share work; one disconnect cancels only its own wait. The last disconnect aborts Jev. */
 export async function planQuery(db: Db, input: string, opts: { view?: boolean; signal?: AbortSignal; origin?: string } = {}): Promise<PlanResult> {
   const q = input.trim().replace(/\s+/g, " ");
@@ -1818,7 +1858,7 @@ export async function planQuery(db: Db, input: string, opts: { view?: boolean; s
   let entry = cache.get(key);
   if (!entry) {
     const controller = new AbortController();
-    entry = { promise: produce(db, q, controller.signal), controller, waiters: 0, pending: true };
+    entry = { promise: (useLegacyPlanner() ? produce : produceV2)(db, q, controller.signal), controller, waiters: 0, pending: true };
     const current = entry;
     cache.set(key, entry);
     if (cache.size > 500) cache.delete(cache.keys().next().value!);

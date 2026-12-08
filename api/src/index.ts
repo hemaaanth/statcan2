@@ -8,8 +8,15 @@ import { ogRoutes } from "./og.ts";
 import { mcpRoutes } from "./mcp_http.ts";
 import { closePngRenderer } from "./png.ts";
 import { planRoutes } from "./plan.ts";
+import { searchBackend, useLegacyPlanner } from "./planner.ts";
+import { warmSearch } from "./search/catalog.ts";
+import { checkSearchArtifacts } from "./search/artifacts.ts";
 
 const { db, captureDir } = await openFromEnv();
+// Log the mounted search build (/search) once; a missing file falls back instead of failing the first search.
+if (!useLegacyPlanner()) checkSearchArtifacts();
+// Load the search catalog and the query embedder now, so the first search does not pay for them.
+if (!useLegacyPlanner()) warmSearch(searchBackend(db));
 const app = new Hono();
 // After the handler, so streamed file responses and HTML pages carry the build IDs too.
 app.use("*", async (c, next) => {

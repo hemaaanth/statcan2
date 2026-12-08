@@ -328,7 +328,8 @@ export interface PlanStep {
   question: string; // short name, e.g. "table", "time", "d2.members"
   answer: string;
   confidence: number | null;
-  source: "jev" | "rule" | "default";
+  /** openai = an LLM step of search v2; search = retrieval/rerank of search v2. */
+  source: "jev" | "rule" | "default" | "openai" | "search";
 }
 
 export interface PlanResult {
@@ -340,7 +341,10 @@ export interface PlanResult {
   /** Up to 4 other readings (other tables or chart types) the page offers as one-click alternatives. */
   alternatives: { label: string; spec: ViewSpec }[];
   steps: PlanStep[];
-  planner: "jev" | "rule" | "heuristic"; // heuristic = Jev unavailable or failed
+  /** openai = search v2 with LLM steps; heuristic = search v2 offline (or legacy without Jev); jev/rule = legacy engine. */
+  planner: "jev" | "rule" | "heuristic" | "openai";
+  /** Search v2: milliseconds per stage (intent, retrieve, pick, members, view, alternatives, total). */
+  timings?: Record<string, number>;
   ms: number;
   build_id: string;
   normalized_build_id: string;
