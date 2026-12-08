@@ -867,7 +867,19 @@ test("time comparison: 'compared to five years ago' is a 5-year window change on
     assert.equal(parseTransform(q), "pct_change_period", q);
     assert.equal(heuristicIntent(q, gaz0).compare, null, q);
   }
-  assert.deepEqual(comparedSpan("cpi vs last month"), { months: 1, phrase: "vs last month" });
+  assert.deepEqual(comparedSpan("cpi vs last month"), { months: 1, phrase: "vs last month", period: true });
+  // N months ago (N >= 2) is a window starting exactly N months before the current month: not the previous period,
+  // not a calendar-year start.
+  for (const [q, from] of [["cpi compared to two months ago", "2026-10"], ["rent compared to six months ago", "2026-06"],
+    ["jobs vs 18 months ago", "2025-06"], ["sales compared to two quarters ago", "2026-06"]] as const) {
+    assert.equal(parseTransform(q), "pct_change_window", q);
+    assert.deepEqual(parseTime(q, 2026, 12).time, { from }, q);
+  }
+  assert.deepEqual(parseTime("cpi compared to six months ago", 2027, 3).time, { from: "2026-09" }, "the window crosses a year boundary");
+  const six = heuristicIntent("rent compared to six months ago", gaz0);
+  assert.equal(six.transform, "pct_change_window");
+  assert.match(six.time?.from ?? "", /^\d{4}-\d{2}$/);
+  assert.equal(buildSpec(wageCube(), heuristicSelect(wageCube(), ctxFor("wages")), six).chart.type, "bar");
   assert.equal(comparedSpan("retail data from last month"), null); // names a period, not a comparison
   assert.equal(parseTransform("rent compared to a year ago"), "pct_change_yoy");
   const i = heuristicIntent("wages compared to five years ago", gaz0);
@@ -902,6 +914,21 @@ test("verifier: a time-spent or duration ask rejects count, persons, number and 
   assert.deepEqual(unitIssues(view([{ name: "Housework", unit: "Hours", fam: "time" }])), []);
   assert.deepEqual(unitIssues(view([{ name: "Housework", unit: "Average minutes per day", fam: "other" }])), []);
   assert.deepEqual(unitIssues(view([{ name: "Housework", unit: "Hours", fam: "time" }, { name: "Participants", unit: "Persons", fam: "count" }])), []);
+  // Every explicit duration ask needs a time unit: a person count or dollars fail, hours pass.
+  for (const q of ["average duration of housework", "duration of commute to work", "minutes of housework per day", "hours worked per week",
+    "how many hours do people work"]) {
+    const qi = heuristicIntent(q, gaz0);
+    for (const [unit, fam] of [["Persons", "count"], ["Number", "count"], ["Dollars", "currency"]]) {
+      const iss = verifyView(view([{ name: "Housework", unit, fam }]), c, qi, q, fresh).filter((x) => x.check === "unit");
+      assert.ok(iss.some((x) => x.hard && /time spent asked/.test(x.text)), `${q} / ${unit}: ${JSON.stringify(iss)}`);
+    }
+    assert.deepEqual(verifyView(view([{ name: "Housework", unit: "Hours", fam: "time" }]), c, qi, q, fresh).filter((x) => x.check === "unit"), [], q);
+  }
+  // A count of people (or a threshold band) is not a duration ask.
+  for (const q of ["number of people working 40 hours or more", "how many workers have long commutes in minutes"]) {
+    assert.deepEqual(verifyView(view([{ name: "Workers", unit: "Persons", fam: "count" }]), c, heuristicIntent(q, gaz0), q, fresh)
+      .filter((x) => x.check === "unit" && /time spent/.test(x.text)), [], q);
+  }
   // A share of time is fine when the user asked for a share.
   const shareQ = "percentage of time spent on housework";
   assert.deepEqual(verifyView(view([{ name: "Housework", unit: "Percent", fam: "percent" }]), c, heuristicIntent(shareQ, gaz0), shareQ, fresh)

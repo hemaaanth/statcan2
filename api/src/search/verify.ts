@@ -28,7 +28,14 @@ const TIME_SPENT = /\b(?:spen[dt]\w*|devot\w*)\b[^.?!]*\b(?:time|hours?|minutes?
 const DURATION_UNIT = /\b(hours?|minutes?|seconds?|days?|weeks?|months?|years?|duration)\b/i;
 const timeUnit = (s: { unit_family?: string | null; unit?: string | null }) =>
   s.unit_family === "time" || ((!s.unit_family || s.unit_family === "other") && DURATION_UNIT.test(s.unit ?? ""));
-export const timeSpentAsk = (q: string) => TIME_SPENT.test(q.toLowerCase().replace(NOT_DURATION, " "));
+/** A duration word ("average duration of housework", "hours worked", "minutes commuting") asks for a time unit, unless it
+ * counts something else ("number of people working") or names a threshold band ("40 hours or more"). */
+const DURATION_WORD = /\b(?:duration|hours?|hrs|minutes?|mins?)\b/;
+const NOT_DURATION_ASK = /\b(?:number of|how many|count of|share of|percent(?:age)? of|proportion of) (?!hours?\b|hrs\b|minutes?\b|mins?\b)|\b\d+(?:\.\d+)? (?:or more )?(?:hours?|hrs|minutes?|mins?)\b/;
+export const timeSpentAsk = (q: string) => {
+  const lq = q.toLowerCase().replace(NOT_DURATION, " ");
+  return TIME_SPENT.test(lq) || (DURATION_WORD.test(lq) && !NOT_DURATION_ASK.test(lq));
+};
 
 /** Last non-null date of a series (end of period when given). */
 function lastOf(points: (string | number | null)[][]): string | null {

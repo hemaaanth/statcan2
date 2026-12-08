@@ -116,7 +116,7 @@ export function parseIndexBase(q: string): { base: string | null; rest: string }
 }
 
 /** Relative and explicit time phrases, deterministic. An index base year is removed first: it is not a window. */
-export function parseTime(q: string, year = CURRENT_YEAR()): { time: TimeAsk | null; explicit: boolean } {
+export function parseTime(q: string, year = CURRENT_YEAR(), month = new Date().getUTCMonth() + 1): { time: TimeAsk | null; explicit: boolean } {
   const lq = parseIndexBase(q).rest;
   let m = lq.match(/\b((?:19|20)\d\d)\s*(?:to|-|–|through|until|and|till)\s*((?:19|20)\d\d)\b/);
   if (m) return { time: { from: m[1], to: m[2] }, explicit: true };
@@ -137,9 +137,15 @@ export function parseTime(q: string, year = CURRENT_YEAR()): { time: TimeAsk | n
     }
   }
   // "compared to five years ago": the window is exactly that span, so the change is measured from then to now.
+  // A span of whole years uses that preset or start year; any other span ("six months ago") starts exactly that many
+  // months before the current month (from "YYYY-MM").
   const span = comparedSpan(lq);
-  if (span && spanTransform(span.months) === "pct_change_window") {
-    const n = Math.ceil(span.months / 12);
+  if (span && spanTransform(span) === "pct_change_window") {
+    if (span.months % 12) {
+      const start = year * 12 + month - 1 - span.months;
+      return { time: { from: `${Math.floor(start / 12)}-${String((start % 12) + 1).padStart(2, "0")}` }, explicit: true };
+    }
+    const n = span.months / 12;
     if ([2, 5, 10, 20].includes(n)) return { time: { preset: `${n}Y` as TimePreset }, explicit: true };
     return { time: { from: String(year - n) }, explicit: true };
   }
@@ -192,18 +198,19 @@ export function categorySides(sides: string[] | null | undefined): string[] | nu
  */
 const UNIT_MONTHS: Record<string, number> = { year: 12, month: 1, quarter: 3, decade: 120 };
 const VS_TIME = /\b(?:compared (?:to|with)|vs\.?|versus|than|from|against) (?:(?:the )?same (?:time|month|quarter|period|week) )?(?:(a|an|one|\d+|[a-z]+) (year|month|quarter|decade)s? ago|(?:the )?(?:last|previous|prior) (year|month|quarter|decade))\b/;
-export function comparedSpan(q: string): { months: number; phrase: string } | null {
+export function comparedSpan(q: string): { months: number; phrase: string; period: boolean } | null {
   const m = fold(q).match(VS_TIME);
   // "data from last month" names a period, not a comparison; "up from last year" and "down from 5 years ago" compare.
   if (!m || (m[0].startsWith("from") && m[3] && m[3] !== "year")) return null;
   const n = m[3] ? 1 : /^(a|an|one)$/.test(m[1]) ? 1 : /^\d+$/.test(m[1]) ? Number(m[1]) : NUM[m[1]] ?? 0;
-  const months = n * UNIT_MONTHS[m[3] ?? m[2]];
-  return months > 0 ? { months, phrase: m[0] } : null;
+  const unit = m[3] ?? m[2];
+  const months = n * UNIT_MONTHS[unit];
+  return months > 0 ? { months, phrase: m[0], period: n === 1 && (unit === "month" || unit === "quarter") } : null;
 }
-/** The transform a compared span asks for: one year is year over year, one month or quarter is the previous period,
- * any longer span is the change over that window. */
-function spanTransform(months: number): Transform {
-  return months === 12 ? "pct_change_yoy" : months <= 3 ? "pct_change_period" : "pct_change_window";
+/** The transform a compared span asks for: one year is year over year, one month or one quarter is the previous
+ * period, any other span ("two months ago", "five years ago") is the change over exactly that window. */
+function spanTransform(span: { months: number; period: boolean }): Transform {
+  return span.months === 12 ? "pct_change_yoy" : span.period ? "pct_change_period" : "pct_change_window";
 }
 
 export function isHistorical(t: TimeAsk | null, year = CURRENT_YEAR()): boolean {
@@ -217,7 +224,7 @@ export function parseTransform(q: string): Transform | null {
   if (/\binflation\b/.test(lq) && !/\b(index|cpi level)\b/.test(lq)) return "pct_change_yoy";
   // "up compared to a year ago" (one year), "vs last month" (previous period), "compared to five years ago" (the window).
   const span = comparedSpan(lq);
-  if (span) return spanTransform(span.months);
+  if (span) return spanTransform(span);
   if (/\b(indexed|index to|rebased|cumulative)\b/.test(lq) || parseIndexBase(q).base) return "index_first";
   return null;
 }

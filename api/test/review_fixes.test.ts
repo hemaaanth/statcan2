@@ -156,12 +156,23 @@ test("artifacts: files from two generations are not mixed; the odd one out is dr
   assert.equal(st.find((a) => a.env === "STATCAN_VECTOR_INDEX")!.problem, "from another generation");
   assert.match(logs[0], /^search build gen_a: /, "only one generation is reported as loaded");
   assert.ok(!logs.some((l) => /expected one generation/.test(l)), logs.join("\n"));
-  assert.equal(logs.filter((l) => /is from gen_b, not gen_a; dropped \(one generation only\)/.test(l)).length, 2, logs.join("\n"));
+  assert.equal(logs.filter((l) => l.includes(`is from ${join(live, "gen_b")}, not ${join(live, "gen_a")}; dropped (one generation only)`)).length, 2, logs.join("\n"));
   // Cards in gen_b and the coord index in gen_a: the cards set the generation.
   const env2: NodeJS.ProcessEnv = { STATCAN_ENRICH: join(live, "gen_b", "enriched_tables.jsonl"), STATCAN_MEMBER_INDEX: join(live, "gen_a", "coord_index.tsv") };
   checkSearchArtifacts(env2, () => {});
   assert.equal(env2.STATCAN_MEMBER_INDEX, undefined);
   assert.equal(env2.STATCAN_ENRICH, join(live, "gen_b", "enriched_tables.jsonl"));
+  // Two different directories that are both named gen_a are two generations, not one.
+  const other = realpathSync(mkdtempSync(join(tmpdir(), "mixed2-")));
+  writeGen(join(other, "gen_a"), ["10100001"], "other");
+  const env3: NodeJS.ProcessEnv = { STATCAN_ENRICH: join(live, "gen_a", "enriched_tables.jsonl"), STATCAN_MEMBER_INDEX: join(other, "gen_a", "coord_index.tsv"),
+    STATCAN_VECTOR_INDEX: join(other, "gen_a", VEC) };
+  const logs3: string[] = [];
+  checkSearchArtifacts(env3, (m) => logs3.push(m));
+  assert.equal(env3.STATCAN_MEMBER_INDEX, undefined, logs3.join("\n"));
+  assert.equal(env3.STATCAN_VECTOR_INDEX, undefined);
+  assert.equal(env3.STATCAN_ENRICH, join(live, "gen_a", "enriched_tables.jsonl"));
+  assert.equal(logs3.filter((l) => l.includes(`is from ${join(other, "gen_a")}, not ${join(live, "gen_a")}; dropped`)).length, 2, logs3.join("\n"));
 });
 
 test("coord rows: dim_id and member_id must be integers and the label non-empty", () => {

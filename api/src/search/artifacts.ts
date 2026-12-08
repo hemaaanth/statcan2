@@ -105,8 +105,9 @@ export function checkSearchArtifacts(env: NodeJS.ProcessEnv = process.env, log: 
     env[k] = real;
     out.push({ env: k, what, path: real, bytes: statSync(real).size });
   }
-  // One generation: the cards' gen_* (else the first file's) wins; a file from another gen_* is dropped.
-  const genOf = (a: ArtifactStatus) => { const g = basename(dirname(a.path!)); return /^gen_/.test(g) ? g : undefined; };
+  // One generation: the cards' gen_* directory (else the first file's) wins; a file from another gen_* directory is
+  // dropped. The full resolved directory is compared, so /a/gen_x and /b/gen_x are two generations.
+  const genOf = (a: ArtifactStatus) => { const d = dirname(a.path!); return /^gen_/.test(basename(d)) ? d : undefined; };
   const kept = out.filter((a) => a.bytes !== undefined && genOf(a));
   const main = kept.length ? genOf(kept.find((a) => a.env === "STATCAN_ENRICH") ?? kept[0]) : undefined;
   const dropped: string[] = [];
