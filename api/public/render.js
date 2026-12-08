@@ -360,7 +360,14 @@ export function parts(state) {
   const status = !q.trim() && !state.spec ? "idle" : plan && plan.status !== "ok" && !state.spec ? plan.status : view ? "ok" : "error";
   const out = { status, head: "", blank: "", table: "", notes: "", download: "", cite: "", api: "", counts: { notes: 0, cite: 0 } };
   if (status === "idle") { out.blank = homeHtml(state.highlights); return out; }
-  if (status === "need_more") { out.blank = `<p class="blank-msg">Continue typing</p>`; return out; }
+  if (status === "need_more") {
+    // The planner says what is missing ("name a place", "which price?"); show it under the prompt.
+    const why = String(plan.reason || "").replace(/^continue typing[:.,]?\s*/i, "");
+    out.blank = why
+      ? `<div class="blank-idle"><p class="blank-msg">Continue typing</p><p class="blank-reason">${esc(why)}</p></div>`
+      : `<p class="blank-msg">Continue typing</p>`;
+    return out;
+  }
   if (status === "no_match") {
     const alts = plan.alternatives ?? [];
     // An explained no_match (a physiographic region, say) says why, under the message, smaller and muted.

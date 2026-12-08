@@ -275,7 +275,7 @@ const chart = {
     PlanResult: { type: "object", properties: { ...provenance, status: { enum: ["ok", "need_more", "no_match"] },
       q: { type: "string" }, reason: { type: "string" }, spec: { $ref: "#/components/schemas/ViewSpec" },
       alternatives: { type: "array", items: { type: "object" } },
-      steps: { type: "array", items: { type: "object" } }, planner: { enum: ["jev", "rule", "heuristic"] },
+      steps: { type: "array", items: { type: "object" } }, planner: { enum: ["jev", "rule", "heuristic", "openai"] }, timings: { type: "object", additionalProperties: { type: "number" } },
       ms: { type: "number" }, view: { $ref: "#/components/schemas/ViewResult" } } },
   } },
   paths: {

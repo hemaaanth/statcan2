@@ -5,6 +5,8 @@ import { askJev, choice, probability, type Answers, type Questions } from "./jev
 import { regions, type Region } from "./regions.ts";
 import { ADDITIVE_FAMILIES, SPEC_VERSION, ViewSpec, type CubeDimension, type CubeInfo, type CubeMember, type DimensionSel, type MemberSel, type PlanResult, type PlanStep, type TimeWindow, type Transform, type ChartType } from "./spec.ts";
 import { runView, type ViewOutcome } from "./view.ts";
+import { dbBackend, type SearchBackend } from "./search/backend.ts";
+import { searchPlan, type EngineResult } from "./search/engine.ts";
 
 type GroupTarget = { label: string; region?: Region; place?: string };
 type Cues = { time: TimeWindow; relativeMonths?: number; geography: string; places: string[]; concepts: string[]; groups?: GroupTarget[]; groupTerms?: string[]; byRegion?: boolean; physiographic?: Region; transform?: Transform; indexBase?: string; chart?: ChartType; requestedChart?: ChartType | "pie" | "table"; horizontal?: boolean; fullHistory: boolean; range: boolean; latest: boolean };
@@ -743,7 +745,7 @@ async function candidates(db: Db, q: string, cues: Cues, concept?: CatalogConcep
   }] : []);
 }
 
-export async function semanticTablePids(db: Db, q: string, signal?: AbortSignal): Promise<string[]> {
+export async function semanticTablePids(db: Db, q: string, signal?: AbortSignal, limit = 12): Promise<string[]> {
   const index = process.env.STATCAN_EMBEDDINGS;
   const key = process.env.OPENAI_API_KEY;
   if (!index || !key) return [];
@@ -766,7 +768,7 @@ export async function semanticTablePids(db: Db, q: string, signal?: AbortSignal)
     throw new Error("Invalid embedding response");
   // Values are validated finite numbers before interpolation; DuckDB's Node binder cannot bind FLOAT[].
   const rows = await db.query(`SELECT pid, list_cosine_similarity(embedding, [${vector.join(",")}]::FLOAT[]) AS score
-    FROM read_parquet($1) ORDER BY score DESC LIMIT 12`, [index]);
+    FROM read_parquet($1) ORDER BY score DESC LIMIT ${Math.max(1, Math.min(200, Math.floor(limit)))}`, [index]);
   // shortcut: two-character queries need one strong semantic match; calibrate this threshold on a larger query set.
   if (q.trim().length <= 2 && Number(rows[0]?.score ?? 0) < 0.3) return [];
   return rows.map((row) => String(row.pid));
@@ -1811,6 +1813,25 @@ async function produce(db: Db, input: string, signal?: AbortSignal): Promise<Pla
   return result("ok", planner, spec, alternatives, substitutedReason);
 }
 
+/** `STATCAN_PLANNER=legacy` keeps the concept/Jev planner; the default is search v2 (OpenAI when keyed, heuristic offline). */
+export const useLegacyPlanner = () => process.env.STATCAN_PLANNER === "legacy";
+const backends = new WeakMap<Db, SearchBackend>();
+
+/** Search v2 backend over the build: the parquet OpenAI embeddings are the semantic fallback when the local index is missing. */
+export function searchBackend(db: Db): SearchBackend {
+  let b = backends.get(db);
+  if (!b) { b = dbBackend(db); backends.set(db, b); }
+  return b;
+}
+
+async function produceV2(db: Db, input: string, signal?: AbortSignal): Promise<PlanResult> {
+  const r: EngineResult = await searchPlan(searchBackend(db), input, {
+    signal, extra: (phrase, k) => semanticTablePids(db, phrase, signal, k),
+  });
+  const { checked: _checked, usage: _usage, alternativeViews: _altViews, ...plan } = r;
+  return plan;
+}
+
 /** Concurrent callers share work; one disconnect cancels only its own wait. The last disconnect aborts Jev. */
 export async function planQuery(db: Db, input: string, opts: { view?: boolean; signal?: AbortSignal; origin?: string } = {}): Promise<PlanResult> {
   const q = input.trim().replace(/\s+/g, " ");
@@ -1818,7 +1839,7 @@ export async function planQuery(db: Db, input: string, opts: { view?: boolean; s
   let entry = cache.get(key);
   if (!entry) {
     const controller = new AbortController();
-    entry = { promise: produce(db, q, controller.signal), controller, waiters: 0, pending: true };
+    entry = { promise: (useLegacyPlanner() ? produce : produceV2)(db, q, controller.signal), controller, waiters: 0, pending: true };
     const current = entry;
     cache.set(key, entry);
     if (cache.size > 500) cache.delete(cache.keys().next().value!);
