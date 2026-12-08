@@ -520,6 +520,62 @@ test("a builder edit after typing a different query (before 750 ms) lands with i
   await page.close();
 });
 
+test("a builder edit that drops a typed draft puts the chart's question back in the box, so the restored bar's angles click", async (t) => {
+  if (!browser) return t.skip(why);
+  const { page, posts, plans, errors } = await open(ok);
+  await page.click('.angles a[data-angle-idx="1"]');
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="1"]');
+  await page.evaluate(`(${typeBox})("inflation rent"); (${builderEdit})()`);
+  assert.equal(await page.inputValue("#q"), "inflation", "the box shows the edited chart's question at once");
+  await page.waitForTimeout(600);
+  await page.waitForFunction(() => !document.body.classList.contains("loading"));
+  assert.equal(await page.locator('.angles a[aria-disabled="true"]').count(), 0, "the restored bar is live");
+  const n = posts.length;
+  await page.click('.angles a[data-angle-idx="2"]');
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="2"]');
+  assert.equal(posts.length - n, 1, "the click posted angle 2's view");
+  assert.equal(posts.at(-1)!.layers[0].pid, PIDS[2]);
+  assert.equal(new URL(page.url()).searchParams.get("q"), "inflation");
+  await page.waitForTimeout(400);
+  assert.equal(plans.filter((p) => p.q === "inflation rent").length, 0, "the typed draft never planned");
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test("a builder edit during a pending Back restore keeps the Back entry's angles, never the previous question's", async (t) => {
+  if (!browser) return t.skip(why);
+  let gate: Promise<void> | null = null;
+  const { page, posts, errors } = await open(async (s, r) => { if (gate) await gate; await r.fulfill({ json: fakeView(s) }).catch(() => {}); });
+  const angleQ = () => page.evaluate(() => ({
+    hist: (history.state as { angles?: { q: string } } | null)?.angles?.q ?? null,
+    bar: [...new Set([...document.querySelectorAll(".angles a[data-angle-idx]")].map((a) => new URL((a as HTMLAnchorElement).href).searchParams.get("q")))] }));
+  // a) the edit right after Back; b) typing first (which retires the on-screen "rent" bar), then the edit.
+  for (const typed of [null, "inflation x"]) {
+    // Two questions in history: "inflation", then "rent" (each with its own angles).
+    await page.fill("#q", "rent");
+    await page.press("#q", "Enter");
+    await page.waitForFunction(() => new URLSearchParams(location.search).get("q") === "rent" && new URLSearchParams(location.search).has("s"));
+    await page.waitForSelector('.angles a[aria-current="true"]:not([aria-disabled])');
+    assert.deepEqual(await angleQ(), { hist: "rent", bar: ["rent"] });
+    let release!: () => void;
+    gate = new Promise<void>((r) => { release = r; });
+    await page.goBack(); // back to "inflation"; its /view is held, so the "rent" bar is still on screen
+    await page.waitForFunction(() => document.body.classList.contains("loading"));
+    const n = posts.length;
+    await page.evaluate(typed ? `(${typeBox})(${JSON.stringify(typed)}); (${builderEdit})()` : `(${builderEdit})()`);
+    assert.equal((await angleQ()).hist, "inflation", `${typed ?? "no typing"}: the edit's history entry keeps the Back entry's angles`);
+    release(); gate = null;
+    await page.waitForTimeout(600);
+    await page.waitForFunction(() => !document.body.classList.contains("loading"));
+    assert.deepEqual(await angleQ(), { hist: "inflation", bar: ["inflation"] }, `${typed ?? "no typing"}: the edited chart lands with the "inflation" bar`);
+    assert.equal((posts.at(-1)!.chart as { horizontal?: boolean }).horizontal, true, "the last post is the edit");
+    assert.ok(posts.length > n);
+    assert.equal(await page.inputValue("#q"), "inflation");
+  }
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
 test("a server-rendered answer is settled: type and undo on a shared link or a blank state never re-plans it", async (t) => {
   if (!browser) return t.skip(why);
   const states = {

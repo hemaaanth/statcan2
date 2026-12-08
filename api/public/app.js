@@ -346,12 +346,16 @@ async function runView(id = ++seq, restore, kind = "view") {
 function onSpec(spec) {
   planCtrl?.abort();
   cancelTyping();
+  // The edit drops the typed draft: the box goes back to the chart's question, so the restored bar is live (liveAngle).
+  els.q.value = state.q;
   state.spec = spec;
   state.edited = true;
   state.pending = true;
-  // The edit keeps the question's angles (live, or retired by typing in the box). The history entry, the resume
-  // record and the queued view all carry them, so the edited chart lands with its angle bar.
-  const restore = { angles: state.angles ?? retired };
+  // The edit keeps the angles of the entry it edits. While a Back/Forward restore is pending (`ahead`), that entry's
+  // angles win: `state.angles` (or angles retired by typing) still belong to the previous screen. Otherwise the
+  // question's angles, live or retired by typing. The history entry, the resume record and the queued view all carry
+  // them, so the edited chart lands with its angle bar.
+  const restore = { angles: ahead ? ahead.restore.angles : (state.angles ?? retired ?? null) };
   history.pushState(restore.angles ? { angles: restore.angles } : null, "", url());
   ahead = { restore };
   clearTimeout(viewTimer);
