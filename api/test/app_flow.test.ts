@@ -447,3 +447,87 @@ test("editing back to any settled answer (one chart, need_more, no_match) plans 
   assert.deepEqual(errors, []);
   await page.close();
 });
+
+/** A builder edit through the builder's own delegated change handler (as in the Back test above). */
+const builderEdit = () => {
+  const b = document.getElementById("builder")!;
+  const box = Object.assign(document.createElement("input"), { type: "checkbox", checked: true });
+  box.dataset.act = "horizontal";
+  b.append(box);
+  box.dispatchEvent(new Event("change", { bubbles: true }));
+};
+const typeBox = (v: string) => { const q = document.getElementById("q") as HTMLInputElement; q.value = v; q.dispatchEvent(new Event("input", { bubbles: true })); };
+
+test("a builder edit cut off by typing resumes on undo with its angle bar; a queued edit timer never aborts it", async (t) => {
+  if (!browser) return t.skip(why);
+  const { page, posts, plans, errors } = await open(ok);
+  const aborted: string[] = [];
+  page.on("requestfailed", (r) => { if (r.url().includes("/api/v1/view")) aborted.push(r.failure()?.errorText ?? "failed"); });
+  await page.click('.angles a[data-angle-idx="1"]');
+  await page.waitForSelector('.angles a[aria-current="true"][data-angle-idx="1"]');
+  const settle = async () => {
+    await page.waitForTimeout(600); // past the edit's 200 ms delay
+    await page.waitForFunction(() => !document.body.classList.contains("loading"));
+    return page.evaluate(() => ({
+      active: document.querySelector('.angles a[aria-current="true"]')?.getAttribute("data-angle-idx") ?? null,
+      disabled: document.querySelectorAll('.angles a[aria-disabled="true"]').length,
+      hist: (history.state as { angles?: { active: number } } | null)?.angles?.active ?? null }));
+  };
+
+  // 1. Edit, then type a letter inside the 200 ms delay (cancels it), then undo: the edit runs with the angles kept.
+  let n = posts.length;
+  await page.evaluate(`(${builderEdit})(); (${typeBox})("inflationx")`);
+  await page.evaluate(`(${typeBox})("inflation")`);
+  let r = await settle();
+  assert.deepEqual(r, { active: "1", disabled: 0, hist: 1 }, "the resumed edit lands with angle 1 active and live");
+  assert.equal(posts.length - n, 1, "one post: the resumed edit");
+  assert.equal((posts.at(-1)!.chart as { horizontal?: boolean }).horizontal, true, "it is the edited spec");
+
+  // 2. Typing before the edit, undo inside its 200 ms delay: the queued timer must not abort the resumed view.
+  n = posts.length;
+  await page.evaluate(`(${typeBox})("inflationy"); (${builderEdit})(); (${typeBox})("inflation")`);
+  r = await settle();
+  assert.equal(r.active, "1");
+  assert.equal(r.disabled, 0);
+  assert.deepEqual(aborted, [], "no /view aborted");
+  assert.equal(posts.length - n, 1, "exactly one post");
+  assert.equal((posts.at(-1)!.chart as { horizontal?: boolean }).horizontal, true);
+  assert.equal(plans.filter((p) => p.q !== "inflation").length, 0, "no plan for a typed variant");
+  assert.deepEqual(errors, []);
+  await page.close();
+});
+
+test("a server-rendered answer is settled: type and undo on a shared link or a blank state never re-plans it", async (t) => {
+  if (!browser) return t.skip(why);
+  const states = {
+    chart: { q: "inflation", plan: null, spec: spec(PIDS[1]), view: fakeView(spec(PIDS[1])), edited: true, error: null },
+    pick: { q: "milk", plan: needMore("milk"), spec: null, view: null, edited: false, error: null },
+    refusal: { q: "us jobs", plan: noMatch("us jobs"), spec: null, view: null, edited: false, error: null },
+  };
+  for (const [name, st] of Object.entries(states)) {
+    const page = await browser.newPage();
+    const errors: string[] = [], plans: string[] = [];
+    page.on("pageerror", (e) => errors.push(e.message));
+    await page.route("**/api/v1/plan?*", (r) => { plans.push(new URL(r.request().url()).searchParams.get("q") ?? ""); return r.fulfill({ json: planFor("x") }); });
+    await page.route("**/api/v1/view", (r) => r.fulfill({ json: fakeView(r.request().postDataJSON()) }));
+    await page.route("**/api/v1/{highlights,cubes,regions}*", (r) => r.fulfill({ json: {} }));
+    // Serve the page with this answer already in its server state (the test server has no tables to answer from).
+    await page.route((u) => u.pathname === "/", async (r) => {
+      const html = await (await r.fetch()).text();
+      await r.fulfill({ contentType: "text/html", body: html.replace(/(<script type="application\/json" id="app-state">)[\s\S]*?(<\/script>)/, (_m, a, b) => a + JSON.stringify(st).replaceAll("<", "\\u003c") + b) });
+    });
+    await page.goto(`${base}/?q=${encodeURIComponent(st.q)}`);
+    const status = await page.evaluate(() => document.body.dataset.status);
+    assert.equal(status, { chart: "ok", pick: "need_more", refusal: "no_match" }[name], name);
+    await page.press("#q", "End");
+    await page.keyboard.type("s");
+    await page.keyboard.press("Backspace");
+    assert.ok(!(await hasClass(page, "typing")), `${name}: no Enter ↵ after undo`);
+    await page.waitForTimeout(1000);
+    assert.deepEqual(plans, [], `${name}: the planner never ran`);
+    assert.equal(await page.evaluate(() => document.body.dataset.status), status);
+    if (name === "chart") assert.ok((await page.locator('.angles a[aria-disabled="true"]').count()) === 0);
+    assert.deepEqual(errors, [], name);
+    await page.close();
+  }
+});

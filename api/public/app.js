@@ -128,8 +128,8 @@ let retired = null;
 /** The question whose answer (a chart, need_more or no_match) is on screen and in the URL; set by setView, dropped by plan. */
 let settledQ = null;
 /**
- * The URL already names `state.spec` but its view has not landed: a Back/Forward restore (`restore` = that entry's
- * angles) or a builder edit. Typing aborts that view; editing back to the question re-runs it, so the screen catches up
+ * The URL already names `state.spec` but its view has not landed: a Back/Forward restore or a builder edit (`restore`
+ * carries the angles to put back when it lands). Typing aborts that view; editing back to the question re-runs it, so the screen catches up
  * with the URL. Cleared when a view lands (setView) or a plan starts.
  */
 let ahead = null;
@@ -198,6 +198,7 @@ els.q.addEventListener("input", () => {
   if (!changed && ahead) {
     // Back on a question whose Back/Forward or builder view the typing aborted: run it again, never revive older angles.
     cancelTyping();
+    clearTimeout(viewTimer); // a queued builder edit would abort the resumed view
     retired = null;
     return runView(++seq, ahead.restore);
   }
@@ -349,7 +350,8 @@ function onSpec(spec) {
   state.edited = true;
   state.pending = true;
   history.pushState(hist(), "", url());
-  ahead = { restore: undefined };
+  // The edit keeps the question's angles (live, or retired by typing in the box), so resuming it restores the bar.
+  ahead = { restore: { angles: state.angles ?? retired } };
   clearTimeout(viewTimer);
   const id = ++seq;
   viewTimer = setTimeout(() => runView(id), 200);
@@ -582,6 +584,8 @@ const relayout = new ResizeObserver(() => { window.Highcharts?.charts.forEach((c
 relayout.observe(els.chart.parentElement);
 
 paint();
+// A server-rendered answer (a shared ?q=&s= link, need_more, no_match) is settled: typing and undoing never re-plans it.
+if (["ok", "need_more", "no_match"].includes(document.body.dataset.status)) settledQ = state.q;
 // Make the link in the bar exact from the first paint: a `q`-only URL gets the resolved `s` (no new history entry).
 if (state.view || state.angles) history.replaceState(hist(), "", url());
 openFromHash();
