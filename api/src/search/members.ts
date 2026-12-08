@@ -8,7 +8,7 @@
  * members and headcounts-for-dollars are rejected deterministically and replaced by the heuristic choice.
  */
 import type { ChartType, CubeDimension, CubeInfo, CubeMember, DimensionSel, TimeWindow, Transform, ViewSpec } from "../spec.ts";
-import type { Intent } from "./intent.ts";
+import { ACRONYM, type Intent } from "./intent.ts";
 import { chatJson, hasOpenAi, MODELS, type LlmUsage } from "./openai.ts";
 import { PROVINCES } from "./places.ts";
 import { TIME_WORDS, TRANSFORM_WORDS } from "./hybrid.ts";
@@ -132,7 +132,7 @@ const MEMBER_SYNONYMS: Record<string, string> = {
   "heart": "heart diseases", stroke: "cerebrovascular diseases", suicide: "intentional self-harm", overdose: "poisoning",
   flu: "influenza", diabetes: "diabetes mellitus", dementia: "alzheimer", covid: "covid-19",
   pay: "wages", salary: "wages", salaries: "wages", jobs: "employment", jobless: "unemployment",
-  petrol: "gasoline", groceries: "food purchased from stores",
+  petrol: "gasoline", dairy: "milk",
 };
 
 /** Add synonym tokens: "cancer" also matches "Malignant neoplasms". */
@@ -325,14 +325,35 @@ export function validateSelection(raw: RawMembers, cube: CubeInfo, shown: Map<nu
 /** Whether the model can add anything: some non-geography dimension has a real choice. */
 const isGeoId = (cube: CubeInfo, id: number | null) => { const d = cube.dimensions.find((x) => x.id === id); return Boolean(d && isGeo(d)); };
 
-export function needsModel(cube: CubeInfo): boolean {
-  return cube.dimensions.some((d) => !isGeo(d) && d.members.length > 1);
+/**
+ * Whether the model can add anything. False (skip the call) when every non-geography dimension with a choice is either
+ * matched by a query word or sits on a strong headline member, every query word is covered, and compared sides are paired.
+ */
+export function needsModel(cube: CubeInfo, base?: Selection, ctx?: MemberContext): boolean {
+  return needsModelWhy(cube, base, ctx) !== null;
+}
+
+/** Why the member model is needed (for traces), or null when the heuristic selection is enough. */
+export function needsModelWhy(cube: CubeInfo, base?: Selection, ctx?: MemberContext): string | null {
+  const choice = cube.dimensions.filter((d) => !isGeo(d) && d.members.length > 1);
+  if (!choice.length) return null;
+  if (!base || !ctx) return "no base";
+  const words = askWords(ctx);
+  if (compareSides(ctx) && base.seriesDim === null) return "compare unpaired";
+  for (const d of choice) {
+    const ms = base.picks.get(d.id) ?? [defaultMember(d)];
+    if (ms.some((m) => tokens(m.label).some((t) => words.has(t)))) continue;
+    if (!headline(d, ms[0])) return `no headline: ${d.name} = ${ms[0].label}`;
+  }
+  const u = uncovered(cube, base, ctx);
+  return u.length ? `uncovered: ${u.join(", ")}` : null;
 }
 
 export async function selectMembers(cube: CubeInfo, ctx: MemberContext, signal?: AbortSignal):
-  Promise<{ selection: Selection; usage?: LlmUsage; dropped: string[]; error?: string }> {
+  Promise<{ selection: Selection; usage?: LlmUsage; dropped: string[]; error?: string; why?: string | null }> {
   const base = heuristicSelect(cube, ctx);
-  if (!hasOpenAi() || !needsModel(cube) || process.env.STATCAN_MEMBER_LLM === "0") return { selection: base, dropped: [] };
+  const why = needsModelWhy(cube, base, ctx);
+  if (!hasOpenAi() || why === null || process.env.STATCAN_MEMBER_LLM === "0") return { selection: base, dropped: [], why };
   const shown = new Map<number, CubeMember[]>();
   const lines: string[] = [];
   for (const d of cube.dimensions) {
@@ -355,13 +376,14 @@ export async function selectMembers(cube: CubeInfo, ctx: MemberContext, signal?:
     const { value, usage } = await chatJson<RawMembers>({
       model: MODELS.members, system: MEMBERS_SYSTEM,
       user: `Query: ${ctx.q}\n${reading}\nTable: ${cube.title} (${cube.pid}, ${cube.frequency ?? ""})\n\n${lines.join("\n")}`,
-      schemaName: "members", schema: MEMBERS_SCHEMA, timeoutMs: Number(process.env.STATCAN_MEMBERS_TIMEOUT_MS) || 6000, signal, maxTokens: 300,
+      schemaName: "members", schema: MEMBERS_SCHEMA, timeoutMs: Number(process.env.STATCAN_MEMBERS_TIMEOUT_MS) || 4000, signal, maxTokens: 200,
+      label: "members",
     });
     const v = validateSelection(value, cube, shown, base, ctx);
-    return { ...v, usage };
+    return { ...v, usage, why };
   } catch (e) {
     if (signal?.aborted) throw e;
-    return { selection: base, dropped: [], error: (e as Error).message, usage: (e as { usage?: LlmUsage }).usage };
+    return { selection: base, dropped: [], error: (e as Error).message, usage: (e as { usage?: LlmUsage }).usage, why };
   }
 }
 
@@ -369,16 +391,25 @@ export async function selectMembers(cube: CubeInfo, ctx: MemberContext, signal?:
 
 export function timeWindow(intent: Intent): TimeWindow {
   const t = intent.time;
-  if (!t) return { preset: "10Y" };
   const w: TimeWindow = {};
-  if (t.from) w.from = t.from;
-  if (t.to) w.to = t.to;
-  if (!w.from && !w.to) w.preset = t.preset ?? "10Y";
-  else if (t.preset === "max" && !w.from) w.preset = "max";
+  if (!t) w.preset = "10Y";
+  else {
+    if (t.from) w.from = t.from;
+    if (t.to) w.to = t.to;
+    if (!w.from && !w.to) w.preset = t.preset ?? "10Y";
+    else if (t.preset === "max" && !w.from) w.preset = "max";
+  }
+  // An index base must be inside the window: start at the base when the window would begin later.
+  const base = intent.index_base;
+  if (base) {
+    const presetYears = w.preset && /^(\d+)Y$/.exec(w.preset)?.[1];
+    const startYear = w.from ? Number(w.from.slice(0, 4)) : presetYears ? new Date().getUTCFullYear() - Number(presetYears) : w.preset === "max" ? 0 : 9999;
+    if (startYear > Number(base.slice(0, 4))) { delete w.preset; w.from = base.slice(0, 4); }
+  }
   return w;
 }
 
-export function buildSpec(cube: CubeInfo, sel: Selection, intent: Intent): ViewSpec {
+function layerOf(cube: CubeInfo, sel: Selection): ViewSpec["layers"][number] {
   const dims: Record<string, DimensionSel> = {};
   for (const d of cube.dimensions) {
     const ms = sel.picks.get(d.id) ?? [defaultMember(d)];
@@ -386,10 +417,211 @@ export function buildSpec(cube: CubeInfo, sel: Selection, intent: Intent): ViewS
     if (uniq.length === 1 && sel.seriesDim !== d.id) dims[String(d.id)] = { use: "fixed", members: { eq: uniq[0].id } };
     else dims[String(d.id)] = { use: "series", members: uniq.length > 1 ? { in: uniq.map((m) => m.id) } : { eq: uniq[0].id } };
   }
+  return { pid: cube.pid, dims };
+}
+
+/** One spec over one or more tables (a comparison whose sides live in two tables gets two layers). */
+export function buildSpec(cube: CubeInfo, sel: Selection, intent: Intent, more: { cube: CubeInfo; sel: Selection }[] = []): ViewSpec {
   const chart: ChartType = intent.chart_type === "bar" || cube.kind === "snapshot" ? "bar" : "line";
-  let transform: Transform = intent.transform;
-  if (transform === "pct_change_yoy" && cube.frequency && /occasional|census|every 5/i.test(cube.frequency)) transform = "level";
-  return { v: 1, layers: [{ pid: cube.pid, dims }], time: timeWindow(intent), transform, chart: { type: chart } };
+  let transform: Transform = intent.index_base ? "index_first" : intent.transform;
+  const all = [cube, ...more.map((x) => x.cube)];
+  if (transform === "pct_change_yoy" && all.some((c) => c.frequency && /occasional|census|every 5/i.test(c.frequency))) transform = "level";
+  const spec: ViewSpec = { v: 1, layers: [layerOf(cube, sel), ...more.map((x) => layerOf(x.cube, x.sel))], time: timeWindow(intent), transform,
+    chart: { type: chart } };
+  if (intent.index_base && transform === "index_first") spec.index_base = intent.index_base;
+  return spec;
+}
+
+// ---------------------------------------------------------------- ask guard
+
+/** Words that name a measure, a statistic or a period rather than a category: the picker and the measure checks own them. */
+const GENERIC = new Set(tokens(`total all both level levels value values amount average mean median rate rates percent percentage share estimate
+  estimates annual annually monthly quarterly weekly yearly daily seasonally adjusted unadjusted trend people person persons population count
+  spend spent spending cost costs price prices expensive cheap big large small most top highest lowest often trends statistic figure figures
+  indexed rebased base index growth change changes going up down rising rise rises falling fall falls increase increasing decrease
+  decreasing higher lower more less over time trend trending doing look like province provinces provincial territory territories
+  city cities cma cmas metro metropolitan region regions regional national canada canadian`));
+
+/** Content words of the request (query + model category hints that repeat query words), stemmed, with synonyms. */
+export function askWords(ctx: MemberContext): Set<string> {
+  const placeT = new Set(ctx.intent.places.flatMap((p) => tokens(p)));
+  const out = new Set<string>();
+  for (const t of tokens(ctx.q)) if (!GENERIC.has(t) && !TIME_WORDS.has(t) && !TRANSFORM_WORDS.has(t) && !placeT.has(t) && !/^\d+$/.test(t)) out.add(t);
+  return withSynonyms(out, [ctx.q]);
+}
+
+/** Raw query words with their alternative tokens (synonyms), for coverage checks. */
+function askGroups(ctx: MemberContext): { word: string; alts: Set<string> }[] {
+  const words = askWords(ctx);
+  const out: { word: string; alts: Set<string> }[] = [];
+  for (const w of ctx.q.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean)) {
+    const ts = tokens(w).filter((t) => words.has(t));
+    if (!ts.length) continue;
+    const alts = new Set(ts);
+    const syn = MEMBER_SYNONYMS[w];
+    if (syn) for (const t of tokens(syn)) alts.add(t);
+    if (ACRONYM[w]) for (const t of tokens(ACRONYM[w])) alts.add(t);
+    if (!out.some((g) => [...alts].some((t) => g.alts.has(t)))) out.push({ word: w, alts });
+  }
+  return out;
+}
+
+/** A headline member: an explicit all/total/both label, a total role, or the country. */
+function headline(d: CubeDimension, m: CubeMember): boolean {
+  return STRONG_DEFAULT.test(m.label) || m.roles.includes("total") || m.roles.includes("country") || PREFER_DEFAULT.some((rx) => rx.test(m.label));
+}
+
+/** Query words that neither the table title nor any chosen member says. */
+export function uncovered(cube: CubeInfo, sel: Selection, ctx: MemberContext): string[] {
+  const have = new Set(tokens(cube.title));
+  for (const ms of sel.picks.values()) for (const m of ms) for (const t of tokens(m.label)) have.add(t);
+  if (sel.seriesDim !== null) for (const t of tokens(cube.dimensions.find((d) => d.id === sel.seriesDim)?.name ?? "")) have.add(t);
+  return askGroups(ctx).filter((g) => ![...g.alts].some((t) => have.has(t))).map((g) => g.word);
+}
+
+/**
+ * What the request asks for that this selection does not show: named places, a province or city breakdown, compared
+ * sides, and specific categories. A table that lacks the requested product never renders its default product instead.
+ * Empty list = the selection answers the ask.
+ */
+export function checkAsk(cube: CubeInfo, sel: Selection, ctx: MemberContext): string[] {
+  const out: string[] = [];
+  const { places, geo_scope } = ctx.intent;
+  const gd = cube.dimensions.find((d) => d.role === "geography") ?? cube.dimensions.find(isGeo);
+  const geoPicks = gd ? sel.picks.get(gd.id) ?? [defaultMember(gd)] : [];
+  const askPlaces = places.filter((p) => norm(p) !== "canada");
+  if (askPlaces.length) {
+    const miss = askPlaces.filter((p) => !geoPicks.some((m) => { const l = norm(m.label); const n = norm(p); return l === n || l.startsWith(`${n},`) || l.startsWith(`${n} (`) || new RegExp(`(?<![a-z0-9])${n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`).test(l); }));
+    if (miss.length) out.push(`place not in this table: ${miss.join(", ")}`);
+  } else if ((geo_scope === "by_province" || geo_scope === "by_cma") && geoPicks.length < 2) {
+    out.push(`no ${geo_scope === "by_province" ? "province" : "city"} breakdown`);
+  }
+  const sides = compareSides(ctx);
+  if (sides) {
+    const shown = [...sel.picks].filter(([id]) => !isGeoId(cube, id)).flatMap(([, ms]) => ms.map((m) => new Set(tokens(m.label))));
+    const miss = sides.filter((s) => {
+      const st = tokens(s).filter((t) => !GENERIC.has(t));
+      return st.length > 0 && !shown.some((lt) => st.some((t) => lt.has(t)));
+    });
+    if (miss.length) out.push(`compared side not in this selection: ${miss.join(", ")}`);
+  }
+  const words = askWords(ctx);
+  const left = uncovered(cube, sel, ctx);
+  if (left.length) {
+    for (const d of cube.dimensions) {
+      if (isGeo(d) || d.members.length < 2) continue;
+      const ms = sel.picks.get(d.id) ?? [defaultMember(d)];
+      const def = defaultMember(d);
+      const onDefault = ms.length === 1 && ms[0].id === def.id;
+      if (!onDefault || tokens(def.label).some((t) => words.has(t))) continue;
+      // A product or category list without a headline member: its default is just the first item, not an answer.
+      if (d.members.length >= 6 && !d.members.some((m) => m.depth === 0 && headline(d, m))) {
+        out.push(`requested item not in ${d.name}: ${left.join(", ")} (default would be "${def.label}")`);
+        continue;
+      }
+      // The requested category exists in this dimension but the selection left it on the total.
+      const hit = left.filter((w) => d.members.some((m) => !m.terminated && tokens(m.label).some((t) => tokens(w).includes(t) || MEMBER_SYNONYMS[w] && tokens(MEMBER_SYNONYMS[w]).includes(t))));
+      if (hit.length) out.push(`requested category not selected in ${d.name}: ${hit.join(", ")}`);
+    }
+  }
+  return out;
+}
+
+/**
+ * Constraint-keeping repair for an empty or failed view: keep geography, the compared series, the unit-carrying
+ * (measure) dimension and every member a query word asked for; reset only the other dimensions to their headline.
+ */
+export function relaxSelection(cube: CubeInfo, sel: Selection, ctx: MemberContext): Selection {
+  const words = askWords(ctx);
+  for (const s of compareSides(ctx) ?? []) for (const t of tokens(s)) words.add(t);
+  const picks = new Map<number, CubeMember[]>();
+  for (const d of cube.dimensions) {
+    const ms = sel.picks.get(d.id);
+    if (!ms) continue;
+    if (isGeo(d) || d.id === sel.seriesDim || d.carries_unit || ms.some((m) => tokens(m.label).some((t) => words.has(t)))) picks.set(d.id, ms);
+  }
+  return { ...sel, picks, notes: [...sel.notes] };
+}
+
+/** Headline reset: keep geography, the compared series and the unit-carrying dimension; every other dimension on its headline. */
+export function headlineSelection(cube: CubeInfo, sel: Selection): Selection {
+  const picks = new Map<number, CubeMember[]>();
+  for (const d of cube.dimensions) {
+    const ms = sel.picks.get(d.id);
+    if (ms && (isGeo(d) || d.id === sel.seriesDim || d.carries_unit)) picks.set(d.id, ms);
+  }
+  return { ...sel, picks, notes: [...sel.notes] };
+}
+
+/**
+ * Sibling members for a stale series in a current table (a discontinued series next to its live successor, e.g. one
+ * "production" series that stopped while "sold off farms" continues). The dimension is a single fixed non-geography
+ * member; siblings share a content word with it and are not flagged discontinued. The caller probes them in one view and
+ * keeps one only when it is current, has the same unit, and still passes the ask guard.
+ */
+export function freshSiblings(cube: CubeInfo, sel: Selection, max = 5): { dim: number; current: CubeMember; siblings: CubeMember[] } | undefined {
+  let best: { dim: number; current: CubeMember; siblings: CubeMember[] } | undefined;
+  for (const d of cube.dimensions) {
+    if (isGeo(d) || d.members.length < 2 || d.id === sel.seriesDim) continue;
+    const ms = sel.picks.get(d.id) ?? [defaultMember(d)];
+    if (ms.length !== 1) continue;
+    const cur = ms[0];
+    const words = new Set(tokens(cur.label).filter((t) => !GENERIC.has(t)));
+    if (!words.size) continue;
+    const sib = d.members.filter((m) => m.id !== cur.id && !m.terminated && tokens(m.label).some((t) => words.has(t)))
+      .sort((a, b) => Math.abs(a.depth - cur.depth) - Math.abs(b.depth - cur.depth)).slice(0, max);
+    if (sib.length && (!best || sib.length > best.siblings.length)) best = { dim: d.id, current: cur, siblings: sib };
+  }
+  return best;
+}
+
+/**
+ * Category repair: a dimension left on its headline while a requested word names one of its live members gets that
+ * member. Returns undefined when nothing changes.
+ */
+export function repairAsk(cube: CubeInfo, sel: Selection, ctx: MemberContext): Selection | undefined {
+  const left = uncovered(cube, sel, ctx);
+  if (!left.length) return undefined;
+  const picks = new Map(sel.picks);
+  const titleT = new Set(tokens(cube.title));
+  let changed = false;
+  for (const w of left) {
+    const alts = new Set(tokens(w));
+    const syn = MEMBER_SYNONYMS[w];
+    if (syn) for (const t of tokens(syn)) alts.add(t);
+    let best: { s: number; d: CubeDimension; m: CubeMember } | undefined;
+    for (const d of cube.dimensions) {
+      if (isGeo(d) || d.id === sel.seriesDim || d.members.length < 2) continue;
+      const ms = picks.get(d.id) ?? [defaultMember(d)];
+      if (ms.length !== 1 || ms[0].id !== defaultMember(d).id) continue;
+      const live = { ...d, members: d.members.filter((m) => !m.terminated) };
+      const b = bestMember(live, alts, titleT, ctx.q);
+      if (b && b.score > 0 && (!best || b.score > best.s)) best = { s: b.score, d, m: b.m };
+    }
+    if (best) { picks.set(best.d.id, [best.m]); changed = true; }
+  }
+  return changed ? { ...sel, picks, notes: [...sel.notes, `repaired: ${left.join(", ")}`] } : undefined;
+}
+
+/** Ask issues that no member choice can fix in this table: a missing place or breakdown, or a missing product. */
+export const hardIssue = (s: string) => /^(place not in|no (province|city) breakdown|requested item not in)/.test(s);
+
+/** Selection read back from a single-layer spec (to re-check a pruned or repaired spec). */
+export function selectionFromSpec(cube: CubeInfo, spec: ViewSpec, base: Selection): Selection {
+  const layer = spec.layers.find((l) => l.pid === cube.pid);
+  if (!layer) return base;
+  const picks = new Map<number, CubeMember[]>();
+  let seriesDim: number | null = null;
+  for (const d of cube.dimensions) {
+    const sel = layer.dims[String(d.id)];
+    if (!sel) continue;
+    const m = sel.members as { eq?: number | string; in?: (number | string)[] };
+    const ids = m.in ?? (m.eq !== undefined ? [m.eq] : []);
+    const ms = ids.map((id) => d.members.find((x) => x.id === Number(id))).filter((x): x is CubeMember => Boolean(x));
+    if (ms.length) picks.set(d.id, ms);
+    if (sel.use === "series" && ms.length > 1) seriesDim = d.id;
+  }
+  return { ...base, picks, seriesDim };
 }
 
 /** Vector route: every dimension fixed to the vector's coordinate. */

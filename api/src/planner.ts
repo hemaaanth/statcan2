@@ -5,6 +5,7 @@ import { askJev, choice, probability, type Answers, type Questions } from "./jev
 import { regions, type Region } from "./regions.ts";
 import { ADDITIVE_FAMILIES, SPEC_VERSION, ViewSpec, type CubeDimension, type CubeInfo, type CubeMember, type DimensionSel, type MemberSel, type PlanResult, type PlanStep, type TimeWindow, type Transform, type ChartType } from "./spec.ts";
 import { runView, type ViewOutcome } from "./view.ts";
+import { publicOrigin } from "./config.ts";
 import { dbBackend, type SearchBackend } from "./search/backend.ts";
 import { searchPlan, type EngineResult } from "./search/engine.ts";
 
@@ -1027,10 +1028,14 @@ async function dimensions(cube: CubeInfo, q: string, cues: Cues, signal?: AbortS
   return { dims, steps };
 }
 
+/** Views the search engine already validated for its own spec (built with the public origin): reused, not re-run. */
+const validatedViews = new WeakMap<PlanResult, ViewOutcome>();
+
 async function attachView(db: Db, result: PlanResult, origin?: string): Promise<PlanResult> {
   if (!result.spec) return result;
   try {
-    const outcome = await runView(db, result.spec, { origin });
+    const reuse = !origin || origin.replace(/\/+$/, "") === publicOrigin() ? validatedViews.get(result) : undefined;
+    const outcome = reuse ?? await runView(db, result.spec, { origin });
     if (outcome.kind === "ok") return { ...result, view: { ...outcome.result, warnings: [
       ...outcome.result.warnings, ...result.steps.filter((s) => s.question === "member_not_found")
         .map((s) => ({ code: "member_not_found" as const, message: s.answer })),
@@ -1828,7 +1833,8 @@ async function produceV2(db: Db, input: string, signal?: AbortSignal): Promise<P
   const r: EngineResult = await searchPlan(searchBackend(db), input, {
     signal, extra: (phrase, k) => semanticTablePids(db, phrase, signal, k),
   });
-  const { checked: _checked, usage: _usage, alternativeViews: _altViews, ...plan } = r;
+  const { checked, usage: _usage, alternativeViews: _altViews, trace: _trace, ...plan } = r;
+  if (checked && plan.spec) validatedViews.set(plan, { kind: "ok", result: checked });
   return plan;
 }
 

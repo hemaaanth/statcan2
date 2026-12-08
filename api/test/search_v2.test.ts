@@ -10,11 +10,14 @@ import { Bm25 } from "../src/search/bm25.ts";
 import { Embedder } from "../src/search/embed.ts";
 import { encodeVectorIndex, VectorIndex } from "../src/search/vectors.ts";
 import { guardPick, rerankPick } from "../src/search/picker.ts";
-import { declineRules, heuristicIntent, parseTime } from "../src/search/intent.ts";
+import { reasoningEffort } from "../src/search/openai.ts";
+import { declineRules, heuristicIntent, parseIndexBase, parseTime, readModelTime, acronymTopic } from "../src/search/intent.ts";
 import { Gazetteer } from "../src/search/places.ts";
-import { allowed, defaultMember, heuristicSelect, validateSelection, type MemberContext } from "../src/search/members.ts";
+import { allowed, buildSpec, checkAsk, defaultMember, freshSiblings, hardIssue, headlineSelection, heuristicSelect, repairAsk, validateSelection, type MemberContext,
+  type Selection } from "../src/search/members.ts";
 import { floorFor, judge, pruneEmpty, specKey, summarize } from "../src/search/validate.ts";
-import { capWithin, censusTopic, freqPrior, freshness, headlinePrior, rrf } from "../src/search/hybrid.ts";
+import { capWithin, censusTopic, freqPrior, freshness, headlinePrior, mergeRanked, rerank, rrf, strongMatch } from "../src/search/hybrid.ts";
+import { getCatalog } from "../src/search/catalog.ts";
 import { parseId } from "../src/search/idroute.ts";
 import { sameCompare, sameGeo, searchPlan, visibleKey } from "../src/search/engine.ts";
 import { tokens } from "../src/search/text.ts";
@@ -207,7 +210,7 @@ const ctxFor = (q: string, gaz = new Gazetteer(new Map())): MemberContext => {
 
 test("member validator drops unshown ids, error measures, and swaps headcount for dollars", () => {
   const c = wageCube();
-  const ctx = ctxFor("how much do workers make");
+  const ctx = ctxFor("how much do workers earn");
   const base = heuristicSelect(c, ctx);
   const [wage, count, se] = c.dimensions[1].members;
   const shown = new Map([[2, c.dimensions[1].members], [3, c.dimensions[2].members]]);
@@ -403,4 +406,126 @@ test("comparison words are not search words", () => {
   assert.equal(i.search_phrases[0], "public private sector employment");
   assert.deepEqual(i.compare, ["public", "private sector employment"]);
   assert.equal(heuristicIntent("average rent in", new Gazetteer(new Map())).search_phrases[0], "average rent");
+});
+
+// ---------------------------------------------------------------- v2 fixes (retrieval merge, ask guard, index base)
+
+test("index base: \"indexed to 2015\" and \"2015=100\" set the base, never the time window", () => {
+  assert.equal(parseIndexBase("house prices indexed to 2015").base, "2015");
+  assert.equal(parseIndexBase("cpi 2002=100").base, "2002");
+  assert.equal(parseIndexBase("cpi since 2015").base, null);
+  const i = heuristicIntent("gdp indexed to 2015", new Gazetteer(new Map()));
+  assert.equal(i.index_base, "2015");
+  const spec = buildSpec(wageCube(), heuristicSelect(wageCube(), ctxFor("wages")), { ...i, time: null });
+  assert.equal(spec.transform, "index_first");
+  assert.equal(spec.index_base, "2015");
+  assert.equal(spec.time.from, "2015"); // the 10-year default window would start after the base
+});
+
+test("\"how much\" alone does not mean earnings", () => {
+  const i = heuristicIntent("how much milk is produced", new Gazetteer(new Map()));
+  assert.ok(![...i.search_phrases, ...i.member_hints, i.topic].join(" ").match(/earn|wage|income/));
+});
+
+const sel = (pid: string, picks: [number, CubeMember[]][] = [], seriesDim: number | null = null): Selection =>
+  ({ pid, picks: new Map(picks), seriesDim, notes: [], source: "heuristic" });
+
+test("ask guard: a table without the requested product is rejected, never shown on its default product", () => {
+  const products = dim(2, "Products", "category", ["Beef", "Pork", "Chicken", "Eggs", "Butter", "Apples"].map((l) => member(l)));
+  const c = cube("18100245", "Monthly average retail prices for selected products", [geo(), products], { unit_families: ["currency"] });
+  const issues = checkAsk(c, heuristicSelect(c, ctxFor("price of saffron")), ctxFor("price of saffron"));
+  assert.ok(issues.some(hardIssue), issues.join("; "));
+  assert.deepEqual(checkAsk(c, heuristicSelect(c, ctxFor("price of butter")), ctxFor("price of butter")), []);
+  const placeIssues = checkAsk(c, sel(c.pid), { ...ctxFor("price of butter"), intent: { ...ctxFor("price of butter").intent, places: ["Alberta"] } });
+  assert.ok(placeIssues.some((x) => x.startsWith("place not in")) && placeIssues.some(hardIssue));
+});
+
+test("repairAsk puts a requested category left on the total; headlineSelection keeps geography and the series", () => {
+  const c = wageCube();
+  const ctx = ctxFor("wages of women");
+  const [, on, qc] = c.dimensions[0].members;
+  const base = sel(c.pid, [[1, [on]]]);
+  assert.ok(checkAsk(c, base, ctx).some((x) => x.startsWith("requested category not selected")));
+  const fixed = repairAsk(c, base, ctx)!;
+  assert.equal(fixed.picks.get(3)?.[0].label, "Women+");
+  assert.deepEqual(checkAsk(c, fixed, ctx), []);
+  assert.equal(repairAsk(c, fixed, ctx), undefined);
+  const s = sel(c.pid, [[1, [on, qc]], [3, [c.dimensions[2].members[2]]], [2, [c.dimensions[1].members[1]]]], 1);
+  const h = headlineSelection(c, s);
+  assert.deepEqual([...h.picks.keys()], [1]);
+});
+
+test("secondary table: a comparison across two tables builds a two-layer spec", () => {
+  const a = wageCube();
+  const b = cube("14100287", "Labour force characteristics", [geo(), dim(2, "Labour force characteristics", "category", [member("Employment"), member("Unemployment rate")])]);
+  const i = heuristicIntent("wages vs employment", new Gazetteer(new Map()));
+  const spec = buildSpec(a, sel(a.pid), i, [{ cube: b, sel: sel(b.pid) }]);
+  assert.deepEqual(spec.layers.map((l) => l.pid), ["14100064", "14100287"]);
+});
+
+test("merged slate: identical readings keep the single-reading order; a second pool adds its tables", async () => {
+  const cs = [
+    cube("14100287", "Labour force characteristics, monthly, seasonally adjusted", [geo()]),
+    cube("14100064", "Employee wages by industry, annual", [geo()], { frequency: "Annual" }),
+    cube("14100023", "Labour force characteristics by industry, annual", [geo()], { frequency: "Annual" }),
+    cube("14100355", "Employment by industry, monthly, seasonally adjusted", [geo()]),
+  ];
+  const cat = await getCatalog(memBackend(cs, () => "2026-09-01"));
+  const input = { phrases: ["employment"], places: [], byProvince: false, core: tokens("employment"), censusOk: false };
+  const pool = ["14100287", "14100023", "14100355"];
+  assert.deepEqual(mergeRanked(cat, [pool, pool], input).map((r) => r.pid), rerank(cat, pool, input).map((r) => r.pid));
+  const both = mergeRanked(cat, [pool, ["14100064", "14100355"]], input).map((r) => r.pid);
+  assert.equal(new Set(both).size, 4);
+  assert.ok(both.indexOf("14100355") < both.indexOf("14100064")); // in both pools beats one pool
+  const r = rerank(cat, ["14100355"], input)[0];
+  assert.ok(strongMatch(cat, r, tokens("employment")), JSON.stringify(r));
+  assert.ok(!strongMatch(cat, rerank(cat, ["14100355"], { ...input, core: tokens("employment wages tips") })[0], tokens("employment wages tips")));
+});
+
+test("merged slate: a strong table found by one pool is not buried under weak tables found by both", async () => {
+  const strong = cube("14100287", "Labour force characteristics, monthly, seasonally adjusted", [geo()]);
+  const weak = Array.from({ length: 30 }, (_, i) => cube(`3610${String(100 + i)}0`, `Gross domestic product table ${i}, annual`, [geo()],
+    { frequency: "Annual", period_max: "2015-01-01" }));
+  const cat = await getCatalog(memBackend([strong, ...weak], () => "2026-09-01"));
+  const input = { phrases: ["labour force"], places: [], byProvince: false, core: tokens("labour force"), censusOk: false };
+  const ids = weak.map((c) => c.pid);
+  const merged = mergeRanked(cat, [[...ids.slice(0, 4), strong.pid, ...ids.slice(4)], ids], input).map((r) => r.pid);
+  assert.equal(merged[0], strong.pid);
+});
+
+test("model time: ranges, single years and presets; nothing said is null", () => {
+  assert.deepEqual(readModelTime("2012.."), { from: "2012" });
+  assert.deepEqual(readModelTime("..2019"), { to: "2019" });
+  assert.deepEqual(readModelTime("2020"), { from: "2020", to: "2020" });
+  assert.deepEqual(readModelTime("10Y"), { preset: "10Y" });
+  assert.equal(readModelTime(null), null);
+  assert.equal(readModelTime("soon"), null);
+});
+
+test("fresh siblings: a fixed member's current relatives in the same dimension, never terminated ones", () => {
+  const total = member("Milk production, total");
+  const sold = member("Milk sold off farms, total", { depth: 1 });
+  const old = member("Milk for ice cream", { depth: 1, terminated: true });
+  const c = cube("32100113", "Milk production and utilization", [geo(), dim(2, "Supply and disposition", "category", [total, sold, old, member("Cheese")])]);
+  const fs = freshSiblings(c, sel(c.pid))!;
+  assert.equal(fs.dim, 2);
+  assert.equal(fs.current.label, total.label);
+  assert.deepEqual(fs.siblings.map((m) => m.label), [sold.label]);
+  assert.equal(freshSiblings(c, sel(c.pid, [], 2)), undefined); // the series dimension is not a fixed member
+});
+
+test("a known acronym in the query fixes the topic", () => {
+  assert.equal(acronymTopic("nhpi", "household income"), "new housing price index");
+  assert.equal(acronymTopic("cpi food", "consumer price index for food"), "consumer price index for food");
+  assert.equal(acronymTopic("rent in toronto", "rent"), "rent");
+});
+
+test("reasoning effort: gpt-5.x uses none, older gpt-5 uses minimal, env overrides", () => {
+  const prev = process.env.STATCAN_REASONING_EFFORT;
+  delete process.env.STATCAN_REASONING_EFFORT;
+  assert.equal(reasoningEffort("gpt-5.4-mini"), "none");
+  assert.equal(reasoningEffort("gpt-5-nano"), "minimal");
+  process.env.STATCAN_REASONING_EFFORT = "low";
+  assert.equal(reasoningEffort("gpt-5.4-mini"), "low");
+  if (prev === undefined) delete process.env.STATCAN_REASONING_EFFORT; else process.env.STATCAN_REASONING_EFFORT = prev;
 });

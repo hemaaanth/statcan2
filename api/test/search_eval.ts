@@ -57,8 +57,11 @@ function toResult(r: EngineResult): Record<string, unknown> {
     alternatives: chart ? r.alternatives.map((a, i) => summarizeView(r.alternativeViews?.[i], a.spec)) : [],
     alt_labels: r.alternatives.map((a) => a.label),
     stages, total_ms: total, cost_usd: r.usage.usd, tokens: { input: r.usage.input, cached: r.usage.cached, output: r.usage.output },
-    llm_calls: r.usage.calls.map((c) => ({ model: c.model, ms: Math.round(c.ms), input: c.input, output: c.output })),
+    llm_calls: r.usage.calls.map((c) => ({ label: c.label ?? null, model: c.model, ms: Math.round(c.ms), input: c.input, output: c.output })),
     planner: r.planner, spec: r.spec ?? null, steps: r.steps,
+    // Full trace: rule / intent / merged ranked lists, picker slate, reserve, per-candidate verdicts and
+    // per-call start/end offsets (ms from query start; llm.* spans are the individual model calls).
+    trace: r.trace ?? null,
   };
 }
 

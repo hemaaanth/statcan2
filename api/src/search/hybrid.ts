@@ -136,6 +136,38 @@ export async function retrieve(cat: Catalog, input: RetrievalInput, qv: QueryVec
   return { pool, ranked, semantic, ms };
 }
 
+/**
+ * One slate from several retrieval pools (rule reading of the raw query + model search phrases): each pool is reranked
+ * under the final reading (its geography and core words), then the reranked lists are fused by RRF. Two identical
+ * readings give exactly the single-reading order. `score` on the result is the fused RRF score.
+ */
+export function mergeRanked(cat: Catalog, pools: string[][], input: RetrievalInput): Ranked[] {
+  const isCensus = (pid: string) => cat.byPid.get(pid)?.family === "census_2021";
+  // Each list ranks the union of all pools. A table one pool missed goes after that pool's own hits (lowest
+  // pool-rank bonus) but keeps its coverage / geography / freshness score, so one recall miss does not bury it.
+  const union = [...new Set(pools.flat())];
+  const lists = pools.filter((p) => p.length).map((pool) => {
+    const own = new Set(pool);
+    const r = rerank(cat, [...pool, ...union.filter((p) => !own.has(p))], input);
+    return input.censusOk ? r : capWithin(r, (x) => isCensus(x.pid), CENSUS_CAP.shown, SHOW_N);
+  });
+  const info = new Map<string, Ranked>();
+  for (const l of lists) for (const r of l) if (!info.has(r.pid)) info.set(r.pid, r);
+  const score = new Map<string, number>();
+  for (const l of lists) l.forEach((r, i) => score.set(r.pid, (score.get(r.pid) ?? 0) + 1 / (RRF_K + i + 1)));
+  const fused = [...info.values()].map((r) => ({ ...r, score: score.get(r.pid)! })).sort((x, y) => y.score - x.score);
+  return input.censusOk ? fused : capWithin(fused, (x) => isCensus(x.pid), CENSUS_CAP.shown, SHOW_N);
+}
+
+/** A strong table outside the shown slate: covers every core word and named place, is current, and its title says at least half the core words. */
+export function strongMatch(cat: Catalog, r: Ranked, core: string[]): boolean {
+  const d = cat.byPid.get(r.pid);
+  const c = core.filter((t) => !TRANSFORM_WORDS.has(t) && !TIME_WORDS.has(t));
+  if (!d || !c.length || (r.cov ?? 0) < 1 || (r.geo ?? 0) < 1 || (r.fresh ?? 0) < 0.6) return false;
+  const title = new Set(tokens(d.search_title || d.title));
+  return c.filter((t) => title.has(t)).length / c.length >= 0.5;
+}
+
 // ---------------------------------------------------------------- rerank
 
 const docTokens = new WeakMap<TableDoc, Set<string>>();

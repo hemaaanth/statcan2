@@ -1,5 +1,5 @@
 /**
- * Step 1: query intent. One gpt-4.1-mini call with a strict JSON schema, or a deterministic heuristic when the key is
+ * Step 1: query intent. One small-model call (MODELS.intent) with a strict JSON schema, or a deterministic heuristic when the key is
  * missing or the call fails. Both produce the same `Intent`. Search phrases are for retrieval only; places, time and
  * transform drive the spec. Places always pass through the catalog gazetteer, so they match published member labels.
  */
@@ -22,6 +22,8 @@ export interface Intent {
   time: TimeAsk | null;
   /** The asked window ends before the freshness floor; old data is what the user wants. */
   historical: boolean;
+  /** Base period for an indexed chart ("indexed to 2015", "2015 = 100"). Never a time window. */
+  index_base: string | null;
   transform: Transform;
   chart_type: "line" | "bar" | null;
   is_comparison: boolean;
@@ -50,11 +52,9 @@ export const SYN: Record<string, string> = {
   women: "women+ females", woman: "women+ females", female: "females women+", men: "men+ males", male: "males men+",
   kids: "children", children: "children", babies: "births", baby: "births", born: "births", die: "deaths", dying: "deaths", died: "deaths",
   moving: "migrants migration", move: "migrants migration", jobs: "employment", job: "employment",
-  restaurants: "food services and drinking places", restaurant: "food services and drinking places",
   inflation: "consumer price index all-items", unemployement: "unemployment", cost: "price", costs: "price",
   spending: "expenditures", spend: "expenditures", salary: "wages", salaries: "wages", pay: "wages earnings", make: "wages earnings",
-  homes: "dwelling", houses: "dwelling", house: "dwelling", nurses: "registered nurses nursing", nurse: "registered nurses nursing",
-  thefts: "theft", stolen: "theft", cars: "motor vehicle", car: "motor vehicle", gas: "gasoline", groceries: "food purchased from stores",
+  homes: "dwelling", houses: "dwelling", house: "dwelling",
 };
 
 const TRANSFORM_WORDS = new Set(tokens("growth change percent percentage year over yoy monthly month annual since last trend rate of", true));
@@ -65,9 +65,25 @@ const NUM: Record<string, number> = { one: 1, two: 2, three: 3, four: 4, five: 5
 
 export const CURRENT_YEAR = () => new Date().getUTCFullYear();
 
-/** Relative and explicit time phrases, deterministic. */
-export function parseTime(q: string, year = CURRENT_YEAR()): { time: TimeAsk | null; explicit: boolean } {
+/** "indexed to 2015", "index 2015=100", "(2015 = 100)", "base year 2015", "rebased to 2015-01". */
+const INDEX_BASE = [
+  /\b(?:indexed|rebased|index(?:ed)?|normali[sz]ed)\s+(?:to|on|at|from)\s+((?:19|20)\d\d(?:-(?:0[1-9]|1[0-2]))?)\b/,
+  /\b((?:19|20)\d\d(?:-(?:0[1-9]|1[0-2]))?)\s*=\s*100\b/,
+  /\bbase(?:\s+(?:year|period))?\s*[:=]?\s*((?:19|20)\d\d(?:-(?:0[1-9]|1[0-2]))?)\b/,
+];
+
+export function parseIndexBase(q: string): { base: string | null; rest: string } {
   const lq = fold(q);
+  for (const rx of INDEX_BASE) {
+    const m = rx.exec(lq);
+    if (m) return { base: m[1], rest: `${lq.slice(0, m.index)} ${lq.slice(m.index + m[0].length)}` };
+  }
+  return { base: null, rest: lq };
+}
+
+/** Relative and explicit time phrases, deterministic. An index base year is removed first: it is not a window. */
+export function parseTime(q: string, year = CURRENT_YEAR()): { time: TimeAsk | null; explicit: boolean } {
+  const lq = parseIndexBase(q).rest;
   let m = lq.match(/\b((?:19|20)\d\d)\s*(?:to|-|–|through|until|and|till)\s*((?:19|20)\d\d)\b/);
   if (m) return { time: { from: m[1], to: m[2] }, explicit: true };
   if ((m = lq.match(/\b(?:since|from|after) ((?:19|20)\d\d)\b/))) return { time: { from: m[1] }, explicit: true };
@@ -102,7 +118,7 @@ export function parseTransform(q: string): Transform | null {
   if (/\b(month over month|m\/m|monthly (percent(age)? )?change|monthly growth|month-to-month|quarterly (percent(age)? )?change|quarter over quarter)\b/.test(lq)) return "pct_change_period";
   if (/\b(year over year|year-over-year|yoy|y\/y|annual (percent(age)? )?change|12-month change|inflation rate|growth rate|growth)\b/.test(lq)) return "pct_change_yoy";
   if (/\binflation\b/.test(lq) && !/\b(index|cpi level)\b/.test(lq)) return "pct_change_yoy";
-  if (/\b(indexed|index to|rebased|cumulative)\b/.test(lq)) return "index_first";
+  if (/\b(indexed|index to|rebased|cumulative)\b/.test(lq) || parseIndexBase(q).base) return "index_first";
   return null;
 }
 
@@ -143,7 +159,9 @@ function geoScope(lq: string, places: string[]): GeoScope {
 }
 
 function requestedStatistic(lq: string): string | null {
-  if (/\b(how much|wages?|salary|salaries|earn|earnings|make|paid|pay|income)\b/.test(lq)) return /\bincome\b/.test(lq) ? "income (dollars)" : "earnings (dollars)";
+  // Pay words only: "how much" alone asks for any quantity (litres, tonnes, dollars), so it never implies earnings.
+  if (/\b(wages?|salary|salaries|earn|earns|earning|earnings|paid|paycheque|paycheck|income)\b|\bpay\b(?! for)|\bmakes? (money|per|an? (hour|year|week|month))\b/.test(lq))
+    return /\bincome\b/.test(lq) ? "income (dollars)" : "earnings (dollars)";
   if (/\b(price|cost|costs|expensive)\b/.test(lq)) return "price";
   if (/\brate\b/.test(lq)) return "rate";
   if (/\b(how many|number of|count)\b/.test(lq)) return "count";
@@ -157,7 +175,7 @@ function requestedStatistic(lq: string): string | null {
 export function heuristicIntent(q: string, gaz: Gazetteer): Intent {
   const lq = fold(q).trim();
   const base: Intent = {
-    status: "chart", reason: "", search_phrases: [], topic: "", places: [], geo_scope: "national", time: null, historical: false,
+    status: "chart", reason: "", search_phrases: [], topic: "", places: [], geo_scope: "national", time: null, historical: false, index_base: null,
     transform: "level", chart_type: null, is_comparison: false, compare: null, is_broad: false, requested_statistic: null,
     member_hints: [], caveat: null, source: "heuristic",
   };
@@ -166,10 +184,11 @@ export function heuristicIntent(q: string, gaz: Gazetteer): Intent {
   const hits = gaz.find(q);
   const places = hits.map((h) => h.label);
   const { time } = parseTime(q);
+  const index_base = parseIndexBase(q).base;
   const sides = lq.split(/\s+(?:vs\.?|versus|compared (?:to|with)|against)\s+/);
   let content = ` ${lq} `;
   for (const h of hits) content = content.replace(new RegExp(`(?<![a-z0-9])${h.span.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`, "g"), " ");
-  content = content.replace(/\b(?:19|20)\d\d\b/g, " ").replace(/\b(by|across|each|every|all) (the )?(provinces?|cmas?|cities|regions?|territor(y|ies)|metropolitan areas?)\b/g, " ")
+  content = parseIndexBase(content).rest.replace(/\b(?:indexed|rebased)\b/g, " ").replace(/\b(?:19|20)\d\d\b/g, " ").replace(/\b(by|across|each|every|all) (the )?(provinces?|cmas?|cities|regions?|territor(y|ies)|metropolitan areas?)\b/g, " ")
     .replace(/\b(last|past|previous) (\d+|[a-z]+) (years?|decades?|months?)\b|\bsince (the )?(covid|pandemic)\b/g, " ")
     // Comparison words carry no topic (the sides are kept in `compare`); "Toronto vs Vancouver population" searches "population".
     .replace(/(?<![a-z0-9])(?:vs\.?|versus|compared (?:to|with))(?![a-z0-9])/g, " ").replace(/\s+/g, " ").trim()
@@ -188,7 +207,7 @@ export function heuristicIntent(q: string, gaz: Gazetteer): Intent {
     topic: content,
     places,
     geo_scope: geoScope(lq, places),
-    time, historical: isHistorical(time),
+    time, historical: isHistorical(time), index_base,
     transform: parseTransform(q) ?? "level",
     is_comparison: Boolean(compare) || places.length >= 2,
     compare,
@@ -202,25 +221,15 @@ export function heuristicIntent(q: string, gaz: Gazetteer): Intent {
 
 const INTENT_SCHEMA = {
   type: "object", additionalProperties: false,
-  required: ["status", "reason", "search_phrases", "topic", "places", "geo_scope", "time", "transform", "chart_type", "is_comparison",
-    "compare_sides", "is_broad", "requested_statistic", "member_hints"],
+  required: ["status", "reason", "search_phrases", "topic", "geo_scope", "time", "compare_sides", "is_broad", "requested_statistic",
+    "member_hints"],
   properties: {
     status: { type: "string", enum: ["chart", "no_match", "need_more"] },
     reason: { type: "string" },
     search_phrases: { type: "array", items: { type: "string" } },
     topic: { type: "string" },
-    places: { type: "array", items: { type: "string" } },
     geo_scope: { type: "string", enum: ["national", "places", "by_province", "by_cma"] },
-    time: {
-      type: "object", additionalProperties: false, required: ["from", "to", "preset"],
-      properties: {
-        from: { type: ["string", "null"] }, to: { type: ["string", "null"] },
-        preset: { type: ["string", "null"], enum: ["latest", "1Y", "2Y", "5Y", "10Y", "20Y", "max", null] },
-      },
-    },
-    transform: { type: "string", enum: ["level", "pct_change_yoy", "pct_change_period", "index_first"] },
-    chart_type: { type: "string", enum: ["auto", "line", "bar"] },
-    is_comparison: { type: "boolean" },
+    time: { type: ["string", "null"] },
     compare_sides: { type: "array", items: { type: "string" } },
     is_broad: { type: "boolean" },
     requested_statistic: { type: ["string", "null"] },
@@ -228,53 +237,71 @@ const INTENT_SCHEMA = {
   },
 } as const;
 
-export const INTENT_SYSTEM = `You turn a search box query into a plan for charting Statistics Canada data tables. Today is ${new Date().toISOString().slice(0, 10)}.
-Return JSON only.
-
-status:
-- "chart": the query asks (even loosely) for a Canadian statistic that Statistics Canada could publish. Single topic words and acronyms ("housing", "energy", "jobs", "LFS", "CPI") are "chart".
-- "no_match": not answerable with Statistics Canada tables. Always no_match for: causal "why" questions ("why did rent go up"); forecasts or predictions of the future; private records about a named person or one household; foreign countries' own statistics ("US unemployment rate", "inflation in Germany") — but Canadian trade, immigration or travel involving another country is "chart"; weather; how-to, service or advice questions ("how to file taxes", "how do I apply for EI").
-- "need_more": too vague to pick any topic ("data", "stats", "numbers", one letter).
-reason: one short sentence. For no_match say why, in plain words, and suggest what the user could ask instead when useful. For need_more say what is missing. For chart use at most 6 words.
-
-search_phrases: 3 or 4 short phrases (2-8 words) in Statistics Canada table vocabulary for finding the table: official measure names, expanded acronyms (CPI -> consumer price index, EI -> employment insurance, NHPI -> new housing price index, GHG -> greenhouse gas emissions), member words ("average retail prices", "registered nurses", "motor vehicle theft", "police-reported crime"). Put the most literal phrase first. No place names, no years.
-topic: the core measure in a few words, without place or time.
-places: Canadian places named in the query, as written (provinces, territories, cities). Empty when none.
-geo_scope: "by_province" when the user asks by/across provinces; "by_cma" for by city/metro area; "places" when places are named; else "national".
-time: from/to as "YYYY" or "YYYY-MM" or null; preset among latest,1Y,2Y,5Y,10Y,20Y,max or null. Examples: "since covid" -> from "2020"; "since 2015" -> from "2015"; "last two years" -> preset "2Y"; "last 10 years" -> "10Y"; "last 50 years" -> from "${CURRENT_YEAR() - 50}"; "2008 to 2010" -> from "2008", to "2010"; "last year" -> preset "2Y"; nothing said -> all null.
-transform: "pct_change_yoy" for growth, year-over-year change, or inflation; "pct_change_period" for month-over-month or quarter-over-quarter change; "index_first" for indexed comparisons; else "level".
-chart_type: "bar" for comparisons across places or categories at one time ("by province"), "line" for trends, else "auto".
-is_comparison: true for "A vs B", "compare A and B", or several places. compare_sides: the two or more sides as written, else [].
-is_broad: true for a one- or two-word topic with no specific measure ("housing", "health care", "energy").
-requested_statistic: the statistic asked for ("average price", "rate", "median income in dollars", "number of people", "hourly wages") or null.
-member_hints: words as Statistics Canada member labels would write them ("15 to 24 years", "65 years and over", "Women+", "Registered nurses", "Milk, 1 litre"). Empty when none.`;
+// Examples here are generic on purpose: none comes from the evaluation queries.
+export const INTENT_SYSTEM = `You read a search query for Statistics Canada data tables. Today is ${new Date().toISOString().slice(0, 10)}. Return JSON.
+status: "chart" when the query asks, even loosely, for a Canadian statistic (one topic word or an acronym counts).
+"no_match" for: causal why-questions; forecasts; data on a named person or one household; another country's own statistics
+(Canadian trade, travel or migration with a country is "chart"); weather; how-to or service questions. "need_more" when no topic is named.
+reason: for no_match or need_more, one plain sentence saying why and what to ask instead; for chart, "".
+search_phrases: 3 short phrases in official table wording (measure names, expanded acronyms, category words). Most literal first. No places, no years.
+topic: the core measure, without place or time.
+geo_scope: by_province (by/across provinces), by_cma (by city or metro area), places (places named), else national.
+time: null when no time is said. Else "YYYY..YYYY" (either side may be empty, "YYYY-MM" allowed) or one of latest, 1Y, 2Y, 5Y, 10Y, 20Y, max.
+"since 2012" -> "2012.."; "last 10 years" -> "10Y". A base year of an index ("indexed to 2012", "2012=100") is not a time.
+compare_sides: the sides of "A vs B" or "compare A and B", as written; else [].
+is_broad: a one- or two-word topic with no specific measure.
+requested_statistic: the statistic asked, for example "average price", "rate", "count", "dollars", "median"; else null.
+member_hints: words as table categories write them, for example "15 to 24 years", "65 years and over", "Women+"; else [].`;
 
 interface RawIntent {
-  status: Intent["status"]; reason: string; search_phrases: string[]; topic: string; places: string[]; geo_scope: GeoScope;
-  time: { from: string | null; to: string | null; preset: TimePreset | null }; transform: Transform; chart_type: "auto" | "line" | "bar";
-  is_comparison: boolean; compare_sides: string[]; is_broad: boolean; requested_statistic: string | null; member_hints: string[];
+  status: Intent["status"]; reason: string; search_phrases: string[]; topic: string; geo_scope: GeoScope;
+  time: string | null; compare_sides: string[]; is_broad: boolean; requested_statistic: string | null; member_hints: string[];
 }
 
+export const INTENT_MAX_TOKENS = 120;
 const timeRx = /^\d{4}(-\d{2})?$/;
+const LATEST_WORDS = /\b(latest|current|currently|now|today|right now|most recent|newest|this (year|month|quarter))\b/;
+const PRESETS: TimePreset[] = ["latest", "1Y", "2Y", "5Y", "10Y", "20Y", "max"];
+
+/** The model's compact time ("2012..", "2010..2020", "2019", "10Y") to a time ask; null when unreadable. */
+export function readModelTime(t: string | null | undefined): TimeAsk | null {
+  const s = String(t ?? "").trim();
+  if (!s || s === "null") return null;
+  if ((PRESETS as string[]).includes(s)) return { preset: s as TimePreset };
+  const [a, b] = s.includes("..") ? s.split("..") : [s, s];
+  const out: TimeAsk = {};
+  if (a && timeRx.test(a.trim())) out.from = a.trim();
+  if (b && timeRx.test(b.trim())) out.to = b.trim();
+  return out.from || out.to ? out : null;
+}
+
+
+/** A known acronym in the query fixes the topic: the model sometimes expands it to the wrong measure. */
+export function acronymTopic(q: string, topic: string): string {
+  const lq = fold(q);
+  const acr = [...new Set(words(lq).filter((w) => ACRONYM[w]).map((w) => ACRONYM[w]))];
+  if (/\br&d\b/.test(lq)) acr.push(ACRONYM["r&d"]);
+  const tt = new Set(tokens(topic));
+  const missing = acr.filter((a) => !tokens(a).every((t) => tt.has(t)));
+  return missing.length ? missing.join("; ") : topic;
+}
 
 export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal): Promise<{ intent: Intent; usage: LlmUsage }> {
   const { value: r, usage } = await chatJson<RawIntent>({
     model: MODELS.intent, system: INTENT_SYSTEM, user: q.slice(0, 500), schemaName: "intent", schema: INTENT_SCHEMA,
-    timeoutMs: Number(process.env.STATCAN_INTENT_TIMEOUT_MS) || 5000, signal, maxTokens: 500,
+    timeoutMs: Number(process.env.STATCAN_INTENT_TIMEOUT_MS) || 5000, signal, maxTokens: INTENT_MAX_TOKENS, label: "intent",
   });
   const h = heuristicIntent(q, gaz);
   // Places: canonical labels from the gazetteer, from the raw query first, then from what the model read.
   const places = [...h.places];
-  for (const p of r.places ?? []) for (const hit of gaz.find(p)) if (!places.includes(hit.label)) places.push(hit.label);
   const rules = parseTime(q);
   let time: TimeAsk | null = null;
   if (rules.explicit) time = rules.time;
-  else if (r.time && (r.time.from || r.time.to || r.time.preset)) {
-    time = {};
-    if (r.time.from && timeRx.test(r.time.from)) time.from = r.time.from;
-    if (r.time.to && timeRx.test(r.time.to)) time.to = r.time.to;
-    if (r.time.preset && !time.from) time.preset = r.time.preset;
-    if (!time.from && !time.to && !time.preset) time = null;
+  else if (h.index_base) time = null; // the model may read an index base year as a window
+  else {
+    time = readModelTime(r.time);
+    // "latest" only when the query asks for the current value; otherwise the default window (a single point cannot show a trend).
+    if (time?.preset === "latest" && !LATEST_WORDS.test(fold(q))) time = null;
   }
   const phrases = [...new Set((r.search_phrases ?? []).map((s) => s.trim()).filter(Boolean))].slice(0, 4);
   let status = r.status;
@@ -284,7 +311,7 @@ export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal)
   if (status === "chart" && dec && dec.status === "no_match") { status = "no_match"; reason = dec.reason; }
   if (status === "need_more" && !dec && phrases.length && !words(q).every((w) => VAGUE.has(w) || STOP.has(w))) status = "chart";
   if (status !== "chart" && !reason) reason = dec?.reason ?? (status === "need_more" ? DECLINE.vague : "No Statistics Canada table answers this question.");
-  const transform = parseTransform(q) ?? (["level", "pct_change_yoy", "pct_change_period", "index_first"].includes(r.transform) ? r.transform : "level");
+  const transform = parseTransform(q) ?? "level";
   const lq = fold(q);
   const scope = geoScope(lq, places) !== "national" ? geoScope(lq, places) : places.length ? "places" : r.geo_scope === "by_province" || r.geo_scope === "by_cma" ? r.geo_scope : "national";
   return {
@@ -292,13 +319,13 @@ export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal)
     intent: {
       status, reason,
       search_phrases: phrases.length ? [h.search_phrases[0] ?? q, ...phrases.filter((p) => fold(p) !== fold(h.search_phrases[0] ?? ""))].slice(0, 5) : h.search_phrases,
-      topic: r.topic?.trim() || h.topic,
+      topic: acronymTopic(q, r.topic?.trim() || h.topic),
       places,
       geo_scope: scope,
-      time, historical: isHistorical(time),
-      transform,
-      chart_type: r.chart_type === "auto" ? null : r.chart_type,
-      is_comparison: Boolean(r.is_comparison) || h.is_comparison,
+      time, historical: isHistorical(time), index_base: h.index_base,
+      transform: h.index_base ? "index_first" : transform,
+      chart_type: null,
+      is_comparison: (r.compare_sides?.length ?? 0) >= 2 || h.is_comparison,
       compare: h.compare ?? (r.compare_sides?.length >= 2 ? r.compare_sides.slice(0, 4) : null),
       is_broad: Boolean(r.is_broad) && !places.length && !h.compare,
       requested_statistic: r.requested_statistic ?? h.requested_statistic,
