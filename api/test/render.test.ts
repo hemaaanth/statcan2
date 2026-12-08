@@ -1,8 +1,11 @@
 // render.js parts() for the angle switcher (ok), the need_more angle picker, and the no_match refusal. Synthetic
 // plans and one synthetic view, so no build mount is needed.
 import assert from "node:assert/strict";
+import { mkdtempSync, realpathSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
-import { decodeSpec, parts, planAngles } from "../public/render.js";
+import { decodeSpec, liveAngle, parts, planAngles, switchAngle } from "../public/render.js";
 import { checkSearchArtifacts } from "../src/search/artifacts.ts";
 import type { PlanResult, ViewResult, ViewSpec } from "../src/spec.ts";
 
@@ -53,7 +56,7 @@ test("ok with alternatives: angle bar under the sub line, the main chart active 
   assert.equal(decodeSpec(href.searchParams.get("s")!).layers[0].pid, "18100268");
 });
 
-test("ok after switching: the clicked angle is active, every other angle stays (at most 4 others)", () => {
+test("ok after switching: the clicked angle is active, every other angle stays (up to 5 others)", () => {
   const main = spec("18100006");
   const many = [...alts, { label: "Fourth", spec: spec("18100001") }, { label: "Fifth", spec: spec("18100002") }];
   const angles = planAngles(plan({ spec: main, alternatives: many }), fakeView(main, "CPI all-items"))!;
@@ -62,7 +65,7 @@ test("ok after switching: the clicked angle is active, every other angle stays (
   const view = fakeView(many[1].spec, "Raw materials price index");
   const p = parts({ q: "inflation", plan: null, spec: view.spec, view, error: null, angles });
   const idx = [...p.head.matchAll(/data-angle-idx="(\d)"[^>]*?( aria-current="true")?>/g)].map((m) => [m[1], Boolean(m[2])]);
-  assert.deepEqual(idx, [["2", true], ["0", false], ["1", false], ["3", false], ["4", false]], "active first, then 4 others");
+  assert.deepEqual(idx, [["2", true], ["0", false], ["1", false], ["3", false], ["4", false], ["5", false]], "active first, then all 5 others");
   assert.match(p.head, /title="CPI all-items"/, "the main answer keeps its title as label");
   // No alternatives: no bar.
   const solo = fakeView(main, "CPI");
@@ -115,11 +118,82 @@ test("no_match refusal: the message and the reason, no picker, no bar", () => {
 });
 
 test("search artifacts: present files are logged with the generation, a missing one is dropped from the env", () => {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "gen_t")));
+  writeFileSync(join(dir, "cards.jsonl"), JSON.stringify({ pid: "18100004" }) + "\n");
   const logs: string[] = [];
-  const env: NodeJS.ProcessEnv = { STATCAN_ENRICH: new URL(import.meta.url).pathname, STATCAN_VECTOR_INDEX: "/search/current/missing.f16" };
+  const env: NodeJS.ProcessEnv = { STATCAN_ENRICH: join(dir, "cards.jsonl"), STATCAN_VECTOR_INDEX: "/search/current/missing.f16" };
   const st = checkSearchArtifacts(env, (m) => logs.push(m));
   assert.ok(st.find((a) => a.env === "STATCAN_ENRICH")!.bytes! > 0);
   assert.equal(env.STATCAN_VECTOR_INDEX, undefined, "missing path falls back to the bundled vectors");
-  assert.match(logs[0], /^search build \S+: cards /);
-  assert.match(logs[1], /^warning: search vectors not found at \/search\/current\/missing\.f16/);
+  assert.match(logs[0], /^search build gen_t\S*: cards /);
+  assert.match(logs[1], /^warning: search vectors at \/search\/current\/missing\.f16 \(STATCAN_VECTOR_INDEX\): not found; falling back/);
+});
+
+// ---------------------------------------------------------------- angle switching (app.js uses these two)
+
+test("liveAngle: a click counts only for the plan of the query on screen", () => {
+  const angles = planAngles(plan({ spec: spec("18100006"), alternatives: alts, q: "inflation" }), fakeView(spec("18100006"), "CPI"))!;
+  assert.equal(liveAngle(angles, 1, "inflation", "inflation"), angles.items[1]);
+  assert.equal(liveAngle(angles, 1, "  inflation ", "inflation  "), angles.items[1], "whitespace is normalized");
+  assert.equal(liveAngle(angles, 1, "rent", "rent"), null, "a new query: the old angles are stale");
+  assert.equal(liveAngle(angles, 1, "inflation", "inflation in BC"), null, "the box was edited: the angles are stale");
+  assert.equal(liveAngle(angles, 1, "inflation"), angles.items[1], "no box (SSR, history)");
+  assert.equal(liveAngle(angles, 9, "inflation", "inflation"), null);
+  assert.equal(liveAngle(angles, Number("x"), "inflation", "inflation"), null);
+  assert.equal(liveAngle(null, 0, "inflation", "inflation"), null);
+});
+
+function switcher() {
+  let seq = 0;
+  const calls: string[] = [];
+  return {
+    calls, bump: () => ++seq,
+    deps: (post: () => Promise<unknown>) => ({
+      post: async () => { calls.push("post"); return post(); },
+      begin: () => ++seq,
+      current: (id: number) => id === seq,
+      commit: (v: unknown) => calls.push(`commit ${String(v)}`),
+      fail: (m: string) => calls.push(`fail ${m}`),
+    }),
+  };
+}
+
+test("switchAngle: success moves the active angle and commits the view", async () => {
+  const angles = planAngles(plan({ spec: spec("18100006"), alternatives: alts }), fakeView(spec("18100006"), "CPI"))!;
+  const s = switcher();
+  assert.equal(await switchAngle(angles, 2, s.deps(async () => "V2")), "ok");
+  assert.equal(angles.active, 2);
+  assert.deepEqual(s.calls, ["post", "commit V2"]);
+});
+
+test("switchAngle: a failed view keeps the previous angle; only the error is shown", async () => {
+  const angles = planAngles(plan({ spec: spec("18100006"), alternatives: alts }), fakeView(spec("18100006"), "CPI"))!;
+  const s = switcher();
+  assert.equal(await switchAngle(angles, 2, s.deps(async () => { throw new Error("Server error 500"); })), "failed");
+  assert.equal(angles.active, 0, "aria-current stays on the chart still on screen");
+  assert.deepEqual(s.calls, ["post", "fail Server error 500"]);
+  // The page keeps the last good chart and shows the error in the warnings, not a blank.
+  const view = fakeView(spec("18100006"), "CPI");
+  const p = parts({ q: "inflation", plan: null, spec: view.spec, view, error: "Server error 500", angles });
+  assert.equal(p.status, "ok");
+  assert.match(p.head, /data-angle-idx="0" title="[^"]*" aria-current="true"/);
+});
+
+test("switchAngle: a newer click or query drops the older answer, and an abort shows nothing", async () => {
+  const angles = planAngles(plan({ spec: spec("18100006"), alternatives: alts }), fakeView(spec("18100006"), "CPI"))!;
+  const s = switcher();
+  assert.equal(await switchAngle(angles, 1, s.deps(async () => { s.bump(); return "late"; })), "dropped");
+  assert.equal(angles.active, 0);
+  assert.equal(await switchAngle(angles, 1, s.deps(async () => { s.bump(); throw new Error("late failure"); })), "dropped");
+  assert.equal(await switchAngle(angles, 1, s.deps(async () => { throw Object.assign(new Error("aborted"), { name: "AbortError" }); })), "dropped");
+  assert.equal(await switchAngle(angles, 7, s.deps(async () => "x")), "stale");
+  assert.deepEqual(s.calls, ["post", "post", "post"], "no commit and no error for a dropped or stale click");
+  assert.equal(angles.active, 0);
+});
+
+test("need_more picker: a failed pick shows the error as an alert above the same list", () => {
+  const p = parts({ q: "economy", plan: plan({ status: "need_more", q: "economy", alternatives: alts }), spec: null, view: null, error: "Server error 502" });
+  assert.equal(p.status, "need_more");
+  assert.match(p.blank, /<p class="blank-reason" role="alert">Server error 502<\/p><ul class="angle-list">/);
+  assert.equal([...p.blank.matchAll(/data-angle-idx=/g)].length, 3);
 });

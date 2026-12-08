@@ -337,7 +337,13 @@ Independent. Not affiliated with Statistics Canada. Values stay as published. ${
       state.edited = true;
       try { state.spec = decodeSpec(s); } catch { state.error = "The chart link is damaged."; }
     } else if (q.trim()) {
-      state.plan = await planQuery(db, q, { view: true, origin, signal: c.req.raw.signal });
+      // A broken search build or a planner bug must not make the page a 500: show the no_match refusal instead.
+      state.plan = await planQuery(db, q, { view: true, origin, signal: c.req.raw.signal }).catch((error) => {
+        if (c.req.raw.signal.aborted) throw error;
+        console.log(`page plan failed: ${error instanceof Error ? error.name : "error"}`);
+        return { status: "no_match" as const, q, alternatives: [], steps: [], planner: "heuristic" as const, ms: 0,
+          build_id: db.manifest.build_id, normalized_build_id: db.normalized.build_id };
+      });
       state.spec = state.plan.spec ?? null;
       state.view = state.plan.view ?? null;
     }

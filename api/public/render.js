@@ -366,6 +366,42 @@ export function planAngles(plan, view) {
   return null;
 }
 
+const normQ = (s) => String(s ?? "").trim().replace(/\s+/g, " ");
+
+/**
+ * The angle a click names, or null when the click is stale: the bar belongs to another question than the one on screen
+ * (`q`) or in the search box (`box`, typed but not planned yet). app.js ignores a stale click, so it never cancels a
+ * search in flight and never pairs one question with another question's chart.
+ */
+export function liveAngle(angles, i, q, box) {
+  if (!angles || !Number.isInteger(i) || normQ(angles.q) !== normQ(q)) return null;
+  if (box != null && normQ(box) !== normQ(q)) return null;
+  return angles.items[i] ?? null;
+}
+
+/**
+ * Show angle `i` of `angles`: fetch first, commit after. Nothing on screen changes (chart, active angle, URL) until
+ * `post` returns the view; then `angles.active` moves and `commit(view, spec)` runs. `begin()` returns a sequence id and
+ * `current(id)` is false once a newer plan, edit or switch started, so a late answer is dropped. On failure only
+ * `fail(message)` runs; the previous chart, active angle and URL stay. Returns "ok", "failed", "dropped" or "stale".
+ */
+export async function switchAngle(angles, i, { post, begin, current, commit, fail }) {
+  const a = angles?.items[i];
+  if (!a) return "stale";
+  const spec = portableSpec(a.spec);
+  const id = begin();
+  let view;
+  try { view = await post(spec); } catch (e) {
+    if (e?.name === "AbortError" || !current(id)) return "dropped";
+    fail(e?.message || "This chart could not be drawn.");
+    return "failed";
+  }
+  if (!current(id)) return "dropped";
+  angles.active = i;
+  commit(view, spec);
+  return "ok";
+}
+
 /** "14100287" → "14-10-0287-01". */
 const tableNumber = (pid) => `${pid.slice(0, 2)}-${pid.slice(2, 4)}-${pid.slice(4)}-01`;
 
@@ -379,11 +415,12 @@ function angleParts(item) {
   return { title: cut < 0 ? title.replace(/\s\([^()]+\)$/, "") : title, hint: [tables, rest].filter(Boolean).join(" · ") };
 }
 
-/** Angle bar under the sub line: the active angle ink-filled, then up to 4 others as links (plain links without JS). */
+/** Angle bar under the sub line: the active angle ink-filled, then up to 5 others as links (plain links without JS). The
+ * planner gives at most 5 alternatives, so every angle of the question stays reachable after any switch. */
 function angleBar(angles, q, view) {
   if (!angles || angles.items.length < 2 || angles.active < 0) return "";
   const active = angles.items[angles.active];
-  const others = angles.items.map((a, i) => ({ a, i })).filter(({ i }) => i !== angles.active).slice(0, 4);
+  const others = angles.items.map((a, i) => ({ a, i })).filter(({ i }) => i !== angles.active).slice(0, 5);
   const label = (a, i) => (i === angles.active ? a.label ?? view.title : a.label ?? "Main answer");
   const cell = (a, i) => {
     const text = i === angles.active ? label(a, i) : (a.label ? altLabel(a, active.spec) : label(a, i));
@@ -393,14 +430,14 @@ function angleBar(angles, q, view) {
 }
 
 /** need_more with verified angles: the user picks one; each is a plain link to its chart without JS. */
-function anglePicker(angles, q, reason) {
+function anglePicker(angles, q, reason, error) {
   const rest = String(reason || "").replace(/^continue typing[:.,]?\s*/i, "");
   const why = rest.charAt(0).toUpperCase() + rest.slice(1);
   const rows = angles.items.slice(0, 5).map((a, i) => {
     const { title, hint } = angleParts(a);
     return `<li><a href="${esc(specHref(q, a.spec))}" data-angle-idx="${i}" title="${esc(a.label)}"><span class="angle-title">${esc(title)}</span>${hint ? `<span class="angle-hint">${esc(hint)}</span>` : ""}</a></li>`;
   }).join("");
-  return `<div class="blank-idle angle-pick"><p class="blank-msg">Pick an angle for “${esc(q.trim())}”</p>${why ? `<p class="blank-reason">${esc(why)}</p>` : ""}<ul class="angle-list">${rows}</ul></div>`;
+  return `<div class="blank-idle angle-pick"><p class="blank-msg">Pick an angle for “${esc(q.trim())}”</p>${why ? `<p class="blank-reason">${esc(why)}</p>` : ""}${error ? `<p class="blank-reason" role="alert">${esc(error)}</p>` : ""}<ul class="angle-list">${rows}</ul></div>`;
 }
 
 /**
@@ -415,7 +452,7 @@ export function parts(state) {
   const out = { status, head: "", blank: "", table: "", notes: "", download: "", cite: "", api: "", counts: { notes: 0, cite: 0 } };
   if (status === "idle") { out.blank = homeHtml(state.highlights); return out; }
   if (status === "need_more") {
-    if (angles?.items.length) { out.blank = anglePicker(angles, q, plan.reason); return out; }
+    if (angles?.items.length) { out.blank = anglePicker(angles, q, plan.reason, error); return out; }
     // The planner says what is missing ("name a place", "which price?"); show it under the prompt.
     const why = String(plan.reason || "").replace(/^continue typing[:.,]?\s*/i, "");
     out.blank = why

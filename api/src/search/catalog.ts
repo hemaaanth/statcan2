@@ -49,6 +49,11 @@ function loadVectors(): VectorIndex | undefined {
   if (vectorFile?.path !== path) {
     let index: VectorIndex | undefined;
     try { index = VectorIndex.load(path); } catch { index = undefined; }
+    if (!index && path !== DEFAULT_VECTOR_INDEX) {
+      // A bad mounted vector file: the bundled index still gives semantic search.
+      console.warn(`warning: search vectors at ${path} not loaded; using the bundled index`);
+      try { index = VectorIndex.load(DEFAULT_VECTOR_INDEX); } catch { index = undefined; }
+    }
     vectorFile = { path, index };
   }
   return vectorFile.index;

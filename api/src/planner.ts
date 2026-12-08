@@ -13,11 +13,18 @@ type GroupTarget = { label: string; region?: Region; place?: string };
 type Cues = { time: TimeWindow; relativeMonths?: number; geography: string; places: string[]; concepts: string[]; groups?: GroupTarget[]; groupTerms?: string[]; byRegion?: boolean; physiographic?: Region; transform?: Transform; indexBase?: string; chart?: ChartType; requestedChart?: ChartType | "pie" | "table"; horizontal?: boolean; fullHistory: boolean; range: boolean; latest: boolean };
 type Candidate = { cube: CubeInfo; titleScore: number; active: boolean; semantic?: boolean };
 type CatalogConcept = { id: string; label: string; description: string; pids: string[] };
-const CONCEPTS: CatalogConcept[] = readFileSync(new URL("../../data/ref/concepts.csv", import.meta.url), "utf8").trim().split("\n").slice(1)
-  .map((line) => {
-    const [id, label, description, pids] = line.split(",");
-    return { id: id!, label: label!, description: description!, pids: pids!.split(";") };
-  });
+/** The legacy planner's hand concept list. Read on first use by the legacy path only: search v2 never loads concepts.csv. */
+let conceptList: CatalogConcept[] | undefined;
+export const CONCEPTS_URL = new URL("../../data/ref/concepts.csv", import.meta.url);
+function concepts(): CatalogConcept[] {
+  return conceptList ??= readFileSync(CONCEPTS_URL, "utf8").trim().split("\n").slice(1)
+    .map((line) => {
+      const [id, label, description, pids] = line.split(",");
+      return { id: id!, label: label!, description: description!, pids: pids!.split(";") };
+    });
+}
+/** True once the legacy concept list was read (tests: search v2 must leave it false). */
+export const conceptsLoaded = () => conceptList !== undefined;
 const STOP: Record<string, true> = Object.fromEntries("a an the is are what how of in on for to by with and or vs versus over since from past last this show me compare compared cost data chart rate".split(" ").map((w) => [w, true]));
 const WORK_TRAVEL = /\b(?:get|go|travel)(?:s|ing)?\s+to\s+(?:(?:their|the|your|our)\s+)?(?:work|jobs?)\b/i;
 const CAR_SALES = /\b(?:car|automobile|motor vehicle)s?\s+sales?\b/i;
@@ -65,18 +72,24 @@ const PLACE_PATTERNS = Object.entries(PLACES).sort(([a], [b]) => b.length - a.le
 const GEOGRAPHY_WORDS = new Set([...Object.keys(PLACES),
   ...regions.flatMap((region) => [region.label, ...region.aliases])]
   .flatMap((label) => label.toLowerCase().match(/\p{L}+/gu) ?? []).filter((word) => word.length >= 5));
-const KNOWN_WORDS = [...new Set([...GEOGRAPHY_WORDS, "years", "months",
-  ...CONCEPTS.flatMap((concept) => concept.label.toLowerCase().match(/\p{L}+/gu) ?? [])])]
-  .filter((word) => word.length >= 5);
-const KNOWN_WORD_SET = new Set(KNOWN_WORDS);
+let knownWords: { list: string[]; set: Set<string> } | undefined;
+function known() {
+  if (!knownWords) {
+    const list = [...new Set([...GEOGRAPHY_WORDS, "years", "months",
+      ...concepts().flatMap((concept) => concept.label.toLowerCase().match(/\p{L}+/gu) ?? [])])]
+      .filter((word) => word.length >= 5);
+    knownWords = { list, set: new Set(list) };
+  }
+  return knownWords;
+}
 function normalizeKnownWords(q: string): string {
   return q.replace(/\p{L}{5,}/gu, (written) => {
     const word = written.toLowerCase();
-    if (KNOWN_WORD_SET.has(word)) return written;
+    if (known().set.has(word)) return written;
     let closest: string | undefined;
     let distance = 3;
     let tied = false;
-    for (const name of KNOWN_WORDS) {
+    for (const name of known().list) {
       const limit = GEOGRAPHY_WORDS.has(name) && word.length >= 7 ? 2 : 1;
       if (Math.abs(name.length - word.length) > limit) continue;
       // A misspelled place keeps its last letter, except a garbled plural (territoriez). Another real name
@@ -587,10 +600,10 @@ function matches(label: string, q: string): number {
 
 function conceptQuestion(): Questions {
   return { concept: { type: "choice", instructions: "Choose the single closest statistical concept to the primary subject of the user's request. Descriptions explain coverage; a comparison can use one concept whose table contains both categories. Choose none for unrelated requests.",
-    criteria: Object.fromEntries([...CONCEPTS.map(({ id, label, description }) => [id, { description: `${label}: ${description}` }]), ["none", { description: "No relevant statistical concept." }]]) } };
+    criteria: Object.fromEntries([...concepts().map(({ id, label, description }) => [id, { description: `${label}: ${description}` }]), ["none", { description: "No relevant statistical concept." }]]) } };
 }
 function lexicalConcept(part: string, censusOnly = false): CatalogConcept | undefined {
-  const eligible = CONCEPTS.filter((concept) => !censusOnly || concept.id.startsWith("census_"));
+  const eligible = concepts().filter((concept) => !censusOnly || concept.id.startsWith("census_"));
   const score = (concept: CatalogConcept, phrase: string) =>
     matches(concept.label, phrase) * 2 + matches(concept.description, phrase);
   let best: CatalogConcept | undefined;
@@ -697,7 +710,7 @@ async function candidates(db: Db, q: string, cues: Cues, concept?: CatalogConcep
     if (!old || score > old.score) ranked.set(pid, { row, score });
   }
   const related = concept && cues.geography !== "one"
-    ? CONCEPTS.filter((other) => other !== concept && matches(other.label, concept.label) >= 2).slice(0, 3) : [];
+    ? concepts().filter((other) => other !== concept && matches(other.label, concept.label) >= 2).slice(0, 3) : [];
   const preferred = [...new Set([...(concept?.pids ?? []), ...parts.flatMap((part) => part?.pids ?? []),
     ...related.flatMap((entry) => entry.pids), ...semantic])].filter((pid) => db.info.get(pid)?.queryable);
   const ordered = [
@@ -1140,13 +1153,13 @@ async function produce(db: Db, input: string, signal?: AbortSignal): Promise<Pla
     const answers = await askJev(cues.places.length === 1 && !cues.range
       ? { q, topic, places: cues.places } : { q: topic }, conceptQuestion(), signal);
     const chosen = choice(answers, "concept");
-    concept = CONCEPTS.find((entry) => entry.id === chosen.value);
+    concept = concepts().find((entry) => entry.id === chosen.value);
     const headlineGrowth = /\b(?:growth|grow|grew|grown)\b/i.test(q) &&
       !/\b(?:components?|drivers?|sources?|births?|deaths?|migration|immigrants?)\b/i.test(q);
     if (headlineGrowth && /\bpopulation\b/i.test(q))
-      concept = CONCEPTS.find((entry) => entry.id === "population_growth_rate");
+      concept = concepts().find((entry) => entry.id === "population_growth_rate");
     else if (headlineGrowth && /\b(?:gdp|gross domestic product)\b/i.test(q))
-      concept = CONCEPTS.find((entry) => entry.id === "gdp_growth_rate");
+      concept = concepts().find((entry) => entry.id === "gdp_growth_rate");
     if (concept?.id.startsWith("census_") && !/\bcensus\b/i.test(q)) {
       const alternative = lexicalConcept(topic);
       const alternativeScore = alternative ? titleScore(alternative.label, topic) : 0;
@@ -1184,7 +1197,7 @@ async function produce(db: Db, input: string, signal?: AbortSignal): Promise<Pla
     : CAR_SALES.test(topic) && !/\b(?:dealers?|retail|industr(?:y|ies)|stores?)\b/i.test(topic) ? "vehicle_sales"
       : language ? languageConcept : undefined;
   if (override && concept?.id !== override) {
-    concept = CONCEPTS.find((entry) => entry.id === override);
+    concept = concepts().find((entry) => entry.id === override);
     const recorded = steps.find((entry) => entry.question === "concept");
     if (recorded) { recorded.answer = override; recorded.source = "rule"; recorded.confidence = null; }
   }
@@ -1216,7 +1229,7 @@ async function produce(db: Db, input: string, signal?: AbortSignal): Promise<Pla
       if (fallback) return fallback;
       try {
         const answer = choice(await askJev({ q, segment: cues.concepts[index], primaryConcept: concept?.id }, questions, signal), "concept");
-        return CONCEPTS.find((entry) => entry.id === answer.value) ?? fallback;
+        return concepts().find((entry) => entry.id === answer.value) ?? fallback;
       } catch (error) {
         if (signal?.aborted) throw error;
         return fallback;

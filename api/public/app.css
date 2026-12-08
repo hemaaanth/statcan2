@@ -36,6 +36,9 @@ main.app{display:flex;align-items:flex-start;min-height:calc(100vh - 56px);max-w
 .angles .angle{flex:none;max-width:48ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:5px 9px;border:1px solid var(--line-strong);background:#fff;color:var(--ink)}
 .angles .angle:hover{text-decoration:none;border-color:var(--ink)}
 .angles .angle[aria-current=true]{background:var(--ink);border-color:var(--ink);color:#fff;cursor:default}
+/* A switch in flight (aria-busy) and the previous question's bar while a new plan runs (aria-disabled, app.js). */
+.angles .angle[aria-busy=true],.angle-list a[aria-busy=true]{cursor:progress}
+.angles .angle[aria-disabled=true],.angle-list a[aria-disabled=true]{opacity:.45;pointer-events:none}
 /* Blank states have no head band: the page shows no rule except the top bar's bottom border. */
 [data-status=idle] .view-head,[data-status=need_more] .view-head,[data-status=no_match] .view-head{display:none}
 

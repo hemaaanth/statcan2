@@ -13,7 +13,7 @@ import { Bm25 } from "../src/search/bm25.ts";
 import { Embedder } from "../src/search/embed.ts";
 import { encodeVectorIndex, VectorIndex } from "../src/search/vectors.ts";
 import { bindFallbackModel, guardBind, guardPick, pickAndBind, rerankPick } from "../src/search/picker.ts";
-import { reasoningEffort } from "../src/search/openai.ts";
+import { chatJson, LlmError, llmErrorCode, reasoningEffort } from "../src/search/openai.ts";
 import { categorySides, declineRules, heuristicIntent, parseIndexBase, parseTime, parseTransform, readModelTime, acronymTopic, timeOnlySide } from "../src/search/intent.ts";
 import { Gazetteer } from "../src/search/places.ts";
 import { allowed, buildSpec, checkAsk, defaultMember, freshSiblings, hardIssue, headlineSelection, heuristicSelect, repairAsk, validateSelection, type MemberContext,
@@ -22,11 +22,12 @@ import { floorFor, judge, pruneEmpty, specKey, summarize } from "../src/search/v
 import { capWithin, censusTopic, freqPrior, freshness, headlinePrior, mergeRanked, rerank, rrf, strongMatch } from "../src/search/hybrid.ts";
 import { getCatalog } from "../src/search/catalog.ts";
 import { parseId } from "../src/search/idroute.ts";
-import { MEMBERS_CALLS, mergeBind, sameCompare, sameGeo, searchPlan, visibleKey } from "../src/search/engine.ts";
-import { verifyView } from "../src/search/verify.ts";
+import { intEnv, MEMBERS_CALLS, mergeBind, sameCompare, sameGeo, searchPlan, visibleKey } from "../src/search/engine.ts";
+import { timeSpentAsk, verifyView } from "../src/search/verify.ts";
 import { unaskedPick } from "../src/search/members.ts";
 import type { Coord } from "../src/search/memindex.ts";
 import { tokens } from "../src/search/text.ts";
+import { conceptsLoaded } from "../src/planner.ts";
 
 delete process.env.OPENAI_API_KEY;
 process.env.STATCAN_LOCAL_EMBED = "0";
@@ -794,4 +795,86 @@ test("engine: \"a year ago\" does not fan out members calls; a real unpaired com
   const vs = await withModel(pick0, () => searchPlan(b2, "dairy farm milk production vs cheese"));
   assert.ok(members(vs) <= MEMBERS_CALLS(), `${members(vs)} members calls`);
   assert.ok(vs.steps.some((s) => s.question === "members_cap"), JSON.stringify(vs.steps));
+});
+
+// ---------------------------------------------------------------- review fixes (9dfe99d): errors, parsing, verifier, env
+
+test("provider errors: steps and reasons carry fixed codes only, never the upstream body", async () => {
+  const leak = "Incorrect API key provided: sk-SECRET-1234; account acme-corp";
+  const saved = { ...process.env };
+  const realFetch = globalThis.fetch;
+  Object.assign(process.env, { CEREBRAS_API_KEY: "test-key", STATCAN_BIND_MODEL: "cerebras:gpt-oss-120b", STATCAN_INTENT_MODEL: "cerebras:gpt-oss-120b",
+    STATCAN_MEMBERS_MODEL: "cerebras:gpt-oss-120b", STATCAN_PICKER_MODEL: "cerebras:gpt-oss-120b" });
+  globalThis.fetch = (async () => new Response(JSON.stringify({ error: { message: leak } }), { status: 401 })) as typeof fetch;
+  try {
+    const { all } = engineFixture();
+    const r = await searchPlan(memBackend(all, () => "2026-06-01"), "dairy farm milk production");
+    const text = JSON.stringify(r);
+    assert.doesNotMatch(text, /SECRET|Incorrect API key|acme/);
+    assert.ok(r.steps.some((s) => /_error$/.test(s.question) && s.answer === "upstream_http_401"), JSON.stringify(r.steps.map((s) => [s.question, s.answer])));
+    assert.equal(conceptsLoaded(), false, "a full search v2 plan never reads concepts.csv");
+    await assert.rejects(chatJson({ model: "cerebras:gpt-oss-120b", system: "s", user: "u", schemaName: "x", schema: {} }),
+      (e: unknown) => e instanceof LlmError && e.message === "upstream_http_401" && !String(e.stack).includes("SECRET"));
+  } finally {
+    globalThis.fetch = realFetch;
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+  // Network failures map to codes too; the raw message ("getaddrinfo ... host") is dropped.
+  assert.equal(llmErrorCode(Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" })), "upstream_timeout");
+  assert.equal(llmErrorCode(new TypeError("fetch failed: getaddrinfo ENOTFOUND internal.example")), "upstream_error");
+  assert.equal(llmErrorCode(new LlmError("upstream_http_503")), "upstream_http_503");
+});
+
+test("parsing: 'compared to / vs a year ago' is a year-over-year change, not a two-sided comparison", () => {
+  for (const q of ["CPI compared to 1 year ago", "CPI vs 1 year ago", "rent compared to a year ago in Ontario", "unemployment vs last year in BC"]) {
+    assert.equal(parseTransform(q), "pct_change_yoy", q);
+    const i = heuristicIntent(q, gaz0);
+    assert.equal(i.compare, null, `${q}: ${JSON.stringify(i.compare)}`);
+    assert.equal(i.is_comparison, false, q);
+    assert.equal(i.transform, "pct_change_yoy", q);
+  }
+  assert.ok(timeOnlySide("a year ago in Ontario") && timeOnlySide("last year in BC") && !timeOnlySide("Ontario"));
+  // Real two-sided comparisons still parse as such.
+  assert.deepEqual(heuristicIntent("food vs shelter prices", gaz0).compare?.length, 2);
+});
+
+test("verifier: a time-spent ask rejects a dollars chart; spending over time still accepts dollars", () => {
+  const c = cube("45100014", "Time use and spending", [geo(), dim(2, "Activity", "category", [member("Housework")])], { unit_families: ["currency", "time"] });
+  assert.ok(timeSpentAsk("how much time do people spend on housework") && timeSpentAsk("hours spent commuting"));
+  assert.ok(!timeSpentAsk("household spending on food over time") && !timeSpentAsk("full-time employment"));
+  const timeQ = "how much time do people spend on housework";
+  const iss = verifyView(view([{ name: "Housework", unit: "Dollars", fam: "currency" }]), c, heuristicIntent(timeQ, gaz0), timeQ, fresh);
+  assert.ok(iss.some((x) => x.check === "unit" && x.hard && /time spent/.test(x.text)), JSON.stringify(iss));
+  const moneyQ = "household spending on food over time";
+  assert.deepEqual(verifyView(view([{ name: "Food", unit: "Dollars", fam: "currency" }]), c, heuristicIntent(moneyQ, gaz0), moneyQ, fresh)
+    .filter((x) => x.check === "unit"), []);
+});
+
+test("verifier: 'Food vs Shelter' needs a distinct plotted series per side", () => {
+  const c = cube("18100004", "Consumer Price Index, monthly", [geo(), dim(2, "Products", "category", [member("Food"), member("Shelter"), member("All-items")])],
+    { unit_families: ["index"] });
+  const q = "Food vs Shelter";
+  const intent = heuristicIntent(q, gaz0);
+  assert.equal(intent.compare?.length, 2, JSON.stringify(intent.compare));
+  const good = view([{ name: "Food", fam: "index", dims: [[2, "Food"]] }, { name: "Shelter", fam: "index", dims: [[2, "Shelter"]] }]);
+  assert.deepEqual(verifyView(good, c, intent, q, fresh).filter((x) => x.check === "comparison"), []);
+  const unrelated = view([{ name: "All-items", fam: "index", dims: [[2, "All-items"]] }, { name: "Gasoline", fam: "index", dims: [[2, "Gasoline"]] }]);
+  assert.ok(verifyView(unrelated, c, intent, q, fresh).some((x) => x.check === "comparison" && x.hard), "neither side plotted");
+  const shared = view([{ name: "Food and shelter", fam: "index", dims: [[2, "Food and shelter"]] }, { name: "All-items", fam: "index", dims: [[2, "All-items"]] }]);
+  assert.ok(verifyView(shared, c, intent, q, fresh).some((x) => x.check === "comparison" && x.hard), "both sides on one series");
+});
+
+test("env: a non-numeric STATCAN_MEMBERS_CALLS falls back to 2", () => {
+  const saved = process.env.STATCAN_MEMBERS_CALLS;
+  try {
+    for (const bad of ["abc", "", " ", "2x", "-1", "1.5", "NaN"]) { process.env.STATCAN_MEMBERS_CALLS = bad; assert.equal(MEMBERS_CALLS(), 2, JSON.stringify(bad)); }
+    process.env.STATCAN_MEMBERS_CALLS = " 3 ";
+    assert.equal(MEMBERS_CALLS(), 3);
+    process.env.STATCAN_MEMBERS_CALLS = "0";
+    assert.equal(MEMBERS_CALLS(), 0);
+    assert.equal(intEnv("STATCAN_NO_SUCH_VAR_FOR_TEST", 7), 7);
+  } finally {
+    if (saved === undefined) delete process.env.STATCAN_MEMBERS_CALLS; else process.env.STATCAN_MEMBERS_CALLS = saved;
+  }
 });

@@ -71,6 +71,7 @@ export class MemberIndex {
       s = e + 1;
       if (!line) continue;
       const f = line.split("\t");
+      if (f.length < 9 || !f[0]) continue; // malformed row: skipped, never a half-filled coordinate
       const [pid, dimId, memId, label, ppath, dimName, term, depth, total] = f;
       let pi = pidIx.get(pid);
       if (pi === undefined) { pi = this.pids.length; this.pids.push(pid); pidIx.set(pid, pi); }
@@ -227,10 +228,17 @@ export class MemberIndex {
 
 function popcount(x: number): number { let c = 0; while (x) { x &= x - 1; c++; } return c; }
 
-let idx: { path: string; index: MemberIndex } | undefined;
+let idx: { path: string; index: MemberIndex | undefined } | undefined;
 export function getMemberIndex(docs: TableDoc[]): MemberIndex | undefined {
   const path = process.env.STATCAN_MEMBER_INDEX;
   if (!path) return undefined;
-  if (idx?.path !== path) idx = { path, index: new MemberIndex(path, docs) };
+  if (idx?.path !== path) {
+    let index: MemberIndex | undefined;
+    try { index = new MemberIndex(path, docs); } catch (e) {
+      // Directory, unreadable or malformed file: members come from the table metadata instead.
+      console.warn(`warning: search coord index at ${path} not loaded (${(e as NodeJS.ErrnoException).code ?? (e as Error).name}); falling back`);
+    }
+    idx = { path, index };
+  }
   return idx.index;
 }

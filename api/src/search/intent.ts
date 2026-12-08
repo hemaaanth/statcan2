@@ -4,7 +4,7 @@
  * transform drive the spec. Places always pass through the catalog gazetteer, so they match published member labels.
  */
 import type { TimePreset, Transform } from "../spec.ts";
-import { chatJson, hasOpenAi, MODELS, type LlmUsage } from "./openai.ts";
+import { chatJson, hasOpenAi, llmErrorCode, MODELS, type LlmUsage } from "./openai.ts";
 import { FOREIGN, FOREIGN_OK, FOREIGN_SHORT, PROVINCES, type Gazetteer } from "./places.ts";
 import { fold, tokens, words, STOP } from "./text.ts";
 import { existsSync, readFileSync } from "node:fs";
@@ -167,8 +167,11 @@ function yearsAgo(lq: string): number | null {
  * compares the same measure over time. It is not a category, so it never becomes a compared side.
  */
 const TIME_SIDE = new RegExp(`^(?:(?:the )?same (?:time|month|quarter|period|week) )?(?:${AGO.source.slice(2, -2)}|(?:the )?(?:last|previous|prior) (?:year|month|quarter|decade|week)|(?:in |back in )?(?:19|20)\\d\\d|(?:before|pre)[- ](?:the )?(?:covid(?:-19)?|pandemic)|then|now|today|this (?:year|month|quarter))$`);
+/** A trailing place or scope phrase after the time ("a year ago in Ontario", "last year in BC", "1 year ago for Canada"). */
+const TRAILING_SCOPE = /\s+(?:in|for|across|at|within|throughout)\s+.+$/;
 export function timeOnlySide(side: string): boolean {
-  return TIME_SIDE.test(fold(side).replace(/[?!.]+$/, "").replace(/\s+/g, " ").trim());
+  const s = fold(side).replace(/[?!.]+$/, "").replace(/\s+/g, " ").trim();
+  return TIME_SIDE.test(s) || TIME_SIDE.test(s.replace(TRAILING_SCOPE, ""));
 }
 /** Compared sides, when at least two remain and none is only a time. */
 export function categorySides(sides: string[] | null | undefined): string[] | null {
@@ -186,7 +189,7 @@ export function parseTransform(q: string): Transform | null {
   if (/\b(year over year|year-over-year|yoy|y\/y|annual (percent(age)? )?change|12-month change|inflation rate|growth rate|growth)\b/.test(lq)) return "pct_change_yoy";
   if (/\binflation\b/.test(lq) && !/\b(index|cpi level)\b/.test(lq)) return "pct_change_yoy";
   // "up compared to a year ago", "vs last year": the change over one year.
-  if (/\b(?:compared (?:to|with)|vs\.?|versus|than|from) (?:(?:the )?same (?:time|month|quarter|period) )?(?:(?:a|one) year ago|last year)\b/.test(lq)) return "pct_change_yoy";
+  if (/\b(?:compared (?:to|with)|vs\.?|versus|than|from) (?:(?:the )?same (?:time|month|quarter|period) )?(?:(?:a|one|1) year ago|(?:12|twelve) months ago|(?:the )?(?:last|previous|prior) year)\b/.test(lq)) return "pct_change_yoy";
   if (/\b(indexed|index to|rebased|cumulative)\b/.test(lq) || parseIndexBase(q).base) return "index_first";
   return null;
 }
@@ -437,7 +440,7 @@ export async function understand(q: string, gaz: Gazetteer, signal?: AbortSignal
     return await llmIntent(q, gaz, signal);
   } catch (e) {
     if (signal?.aborted) throw e;
-    return { intent: heuristicIntent(q, gaz), error: (e as Error).message, usage: (e as { usage?: LlmUsage }).usage };
+    return { intent: heuristicIntent(q, gaz), error: llmErrorCode(e), usage: (e as { usage?: LlmUsage }).usage };
   }
 }
 

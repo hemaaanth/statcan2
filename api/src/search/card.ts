@@ -176,8 +176,9 @@ export class CardBuilder {
   constructor(enrichedPath: string, coordPath?: string) {
     for (const l of readFileSync(enrichedPath, "utf8").split("\n")) {
       if (!l.trim()) continue;
-      const t = JSON.parse(l) as EnrichedTable;
-      this.tables.set(t.pid, t);
+      let t: EnrichedTable | undefined;
+      try { t = JSON.parse(l) as EnrichedTable; } catch { continue; } // a bad line drops one table, not the builder
+      if (typeof t?.pid === "string") this.tables.set(t.pid, t);
     }
     if (!coordPath) return;
     // Byte ranges per pid (the TSV is grouped by pid). The file stays on disk; rows are decoded per table.
@@ -247,10 +248,16 @@ export class CardBuilder {
   close() { if (this.fd !== undefined) closeSync(this.fd); }
 }
 
-let cb: CardBuilder | undefined;
+let cb: { builder: CardBuilder | undefined } | undefined;
 export function getCardBuilder(): CardBuilder | undefined {
   const enr = process.env.STATCAN_CARD_ENRICH || process.env.STATCAN_ENRICH;
   const coord = process.env.STATCAN_CARD_COORDS || process.env.STATCAN_MEMBER_INDEX;
   if (!enr) return undefined;
-  return (cb ??= new CardBuilder(enr, coord));
+  if (!cb) {
+    try { cb = { builder: new CardBuilder(enr, coord) }; } catch (e) {
+      console.warn(`warning: card builder files not loaded (${(e as NodeJS.ErrnoException).code ?? (e as Error).name}); no card builder`);
+      cb = { builder: undefined };
+    }
+  }
+  return cb.builder;
 }

@@ -66,9 +66,21 @@ export const MODELS = {
 };
 export const BIND_DEFAULT = "cerebras:gpt-oss-120b";
 
+/** A model call failed. The message is a fixed code (upstream_http_401, upstream_timeout, ...): the upstream response
+ * body can echo request details (even a masked key), so it is never kept, logged, or sent to API callers. */
 export class LlmError extends Error {
   readonly usage?: LlmUsage;
-  constructor(message: string, usage?: LlmUsage) { super(message); this.usage = usage; }
+  readonly code: string;
+  constructor(code: string, usage?: LlmUsage) { super(code); this.code = code; this.usage = usage; }
+}
+
+/** The public form of any model-call error: a fixed code, never upstream text. */
+export function llmErrorCode(e: unknown): string {
+  if (e instanceof LlmError) return e.code;
+  const name = (e as { name?: string } | null)?.name;
+  if (name === "TimeoutError") return "upstream_timeout";
+  if (name === "AbortError") return "upstream_aborted";
+  return "upstream_error";
 }
 
 export async function chatJson<T>(opts: {
@@ -77,7 +89,7 @@ export async function chatJson<T>(opts: {
 }): Promise<LlmCall<T>> {
   const pv = provider(opts.model);
   const key = pv.key;
-  if (!key) throw new LlmError(`${pv.name} API key is not set`);
+  if (!key) throw new LlmError(`${pv.name}_key_missing`);
   const t = performance.now();
   const reasoning = /^(gpt-5|o\d)/.test(pv.model);
   const oss = pv.name !== "openai";
@@ -92,29 +104,35 @@ export async function chatJson<T>(opts: {
       max_completion_tokens: (opts.maxTokens ?? 800) + (reasoningEffort(opts.model) === "none" ? 0 : 1500) }
       : { temperature: 0, seed: 7, max_tokens: opts.maxTokens ?? 800 }), // seed: best-effort repeatable answers
   };
-  const res = await fetch(`${pv.url}/chat/completions`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
-    body: JSON.stringify(body),
-    signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
-  });
+  let res: Response;
+  try {
+    res = await fetch(`${pv.url}/chat/completions`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
+      body: JSON.stringify(body),
+      signal: opts.signal ? AbortSignal.any([opts.signal, timeout]) : timeout,
+    });
+  } catch (e) {
+    if (opts.signal?.aborted) throw e;
+    throw new LlmError(llmErrorCode(e));
+  }
   const json = await res.json().catch(() => ({})) as {
     choices?: { message?: { content?: string; refusal?: string } }[];
     usage?: { prompt_tokens?: number; completion_tokens?: number; prompt_tokens_details?: { cached_tokens?: number } };
-    error?: { message?: string };
   };
   const input = json.usage?.prompt_tokens ?? 0;
   const cached = json.usage?.prompt_tokens_details?.cached_tokens ?? 0;
   const output = json.usage?.completion_tokens ?? 0;
   const usage: LlmUsage = { model: opts.model, input, cached, output, usd: price(opts.model, input, cached, output),
     ms: performance.now() - t, label: opts.label, start: t, end: performance.now() };
-  if (!res.ok) throw new LlmError(`${pv.name} HTTP ${res.status}: ${String(json.error?.message ?? "").slice(0, 200)}`, usage);
+  // Only the status code leaves this function: the body's error text is dropped.
+  if (!res.ok) throw new LlmError(`upstream_http_${res.status}`, usage);
   const content = json.choices?.[0]?.message?.content;
-  if (!content) throw new LlmError(json.choices?.[0]?.message?.refusal ? "model refused" : "empty model output", usage);
+  if (!content) throw new LlmError(json.choices?.[0]?.message?.refusal ? "upstream_refused" : "upstream_empty", usage);
   try {
     return { value: JSON.parse(content) as T, usage };
   } catch {
-    throw new LlmError("model output is not JSON", usage);
+    throw new LlmError("upstream_bad_json", usage);
   }
 }
 

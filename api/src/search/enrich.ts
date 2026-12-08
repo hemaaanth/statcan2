@@ -22,14 +22,30 @@ let cache: { path: string; map: Map<string, Card> } | undefined;
 
 export function enrichPath(): string | undefined { return process.env.STATCAN_ENRICH || undefined; }
 
+/** Cards by pid. A bad file gives an empty map (raw catalog titles) and a bad line is skipped: both are logged, never thrown. */
+export function loadCards(path: string, log: (m: string) => void = console.warn): Map<string, Card> {
+  const map = new Map<string, Card>();
+  let text: string;
+  try { text = readFileSync(path, "utf8"); } catch (e) {
+    log(`warning: search cards at ${path} not readable (${(e as NodeJS.ErrnoException).code ?? "error"}); using raw catalog titles`);
+    return map;
+  }
+  let bad = 0;
+  for (const l of text.split("\n")) {
+    if (!l.trim()) continue;
+    try {
+      const c = JSON.parse(l) as Card;
+      if (c && typeof c.pid === "string") map.set(c.pid, c); else bad++;
+    } catch { bad++; }
+  }
+  if (bad) log(`warning: search cards at ${path}: ${bad} malformed line(s) skipped, ${map.size} kept`);
+  return map;
+}
+
 export function enrichDocs(docs: TableDoc[]): TableDoc[] {
   const path = enrichPath();
   if (!path) return docs;
-  if (cache?.path !== path) {
-    const map = new Map<string, Card>();
-    for (const l of readFileSync(path, "utf8").split("\n")) if (l.trim()) { const c = JSON.parse(l) as Card; map.set(c.pid, c); }
-    cache = { path, map };
-  }
+  if (cache?.path !== path) cache = { path, map: loadCards(path) };
   return docs.map((d) => {
     const c = cache!.map.get(d.pid);
     if (!c) return d;

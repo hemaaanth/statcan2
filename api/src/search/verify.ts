@@ -19,6 +19,11 @@ const COUNT_ASK = /\b(count|how many|number of)\b/;
 const RATE_SAID = /rate|percent|%|per |ratio|proportion|share|per cent/i;
 /** "spend" is a time verb when the query names a time unit ("time spent on housework"). */
 const SPEND_VERB = /\b(spend|spends|spending|spent)\b/g;
+/** An explicit time-spent ask ("how much time do Canadians spend on housework", "hours spent commuting"). Time words that
+ * are not a duration ("over time", "full-time") are dropped first, so "spending on food over time" stays a dollar ask. */
+const NOT_DURATION = /\b(?:over|across|through) time\b|\b(?:full|part|first|real|same|any|some|at the) ?-?time\b|\btime series\b/g;
+const TIME_SPENT = /\b(?:spen[dt]\w*|devot\w*)\b[^.?!]*\b(?:time|hours?|minutes?|mins?)\b|\b(?:time|hours?|minutes?|mins?)\b[^.?!]*\bspen[dt]\w*|\bhow long\b/;
+export const timeSpentAsk = (q: string) => TIME_SPENT.test(q.toLowerCase().replace(NOT_DURATION, " "));
 
 /** Last non-null date of a series (end of period when given). */
 function lastOf(points: (string | number | null)[][]): string | null {
@@ -62,7 +67,9 @@ export function verifyView(view: ViewResult, cube: CubeInfo, intent: Intent, q: 
     const countAsk = COUNT_ASK.test(lq) || /\bcount\b/.test(stat);
     const dollars = (s: string) => DOLLAR_ASK.test(s) && !NOT_DOLLARS.test(s);
     const rate = (s: string) => RATE_ASK.test(s);
-    if ((dollars(lq) || dollars(stat)) && !countAsk && fams.size && !fams.has("currency") && !/\$|dollar|cents?\b/i.test(said))
+    if (timeAsk && timeSpentAsk(q) && fams.size && [...fams].every((f) => f === "currency"))
+      out.push({ check: "unit", hard: true, text: "time spent asked, chart shows dollars" });
+    else if ((dollars(lq) || dollars(stat)) && !countAsk && fams.size && !fams.has("currency") && !/\$|dollar|cents?\b/i.test(said))
       out.push({ check: "unit", hard: dollars(lq), text: `dollars asked, chart shows ${[...fams].join("/")}` });
     else if ((rate(lq) || rate(stat)) && !countAsk && fams.size && [...fams].every((f) => f === "count" || f === "currency") && !RATE_SAID.test(said))
       out.push({ check: "unit", hard: rate(lq), text: `rate asked, chart shows ${[...fams].join("/")}` });
@@ -90,7 +97,9 @@ export function verifyView(view: ViewResult, cube: CubeInfo, intent: Intent, q: 
   if (sides) {
     const pids = new Set(series.map((s) => s.pid));
     const multi = pids.size > 1 || new Set(series.map((s) => s.layer)).size > 1;
-    const text = series.map((s) => new Set(tokens(`${s.name} ${s.coordinate.map((c) => c.label).join(" ")}`)));
+    // Across tables a series name can be only its place ("Canada"): its own table title then says what it is.
+    const srcTitle = new Map((view.sources ?? []).map((s) => [s.pid, s.title]));
+    const text = series.map((s) => new Set(tokens(`${s.name} ${s.coordinate.map((c) => c.label).join(" ")}${multi ? ` ${srcTitle.get(s.pid) ?? ""}` : ""}`)));
     // Words every series says (or the table title says, on one table) cannot tell the sides apart. The table title, not
     // the view title: a view title can list the plotted members ("Food, Shelter"), which are exactly the side words.
     const common = new Set([...(text[0] ?? [])].filter((t) => text.every((x) => x.has(t))));
@@ -110,9 +119,11 @@ export function verifyView(view: ViewResult, cube: CubeInfo, intent: Intent, q: 
     const live = series.filter((s) => lastOf(s.points as (string | number | null)[][]) !== null);
     if (missing.length) out.push({ check: "comparison", hard: true, text: `compared side has no data: ${missing.join(", ")}` });
     else if (live.length < sides.length) out.push({ check: "comparison", hard: true, text: `${live.length} of ${sides.length} compared sides plotted` });
-    else if (!multi && zero.length && zero.length < checkable.length)
+    // Each requested side must match its own plotted series. Two live series that match no side ("Food vs Shelter"
+    // answered with two unrelated series) fail too: series.length >= 2 alone proves nothing.
+    else if (zero.length)
       out.push({ check: "comparison", hard: true, text: `compared side not plotted: ${zero.map((i) => sides[i]).join(", ")}` });
-    else if (!multi && checkable.length >= 2 && zero.length < checkable.length && matching(adj) < checkable.length - zero.length)
+    else if (checkable.length >= 2 && matching(adj) < checkable.length)
       out.push({ check: "comparison", hard: true, text: "compared sides share one series" });
     if (stale.length) out.push({ check: "comparison", hard: false, text: `compared side out of date: ${stale.join(", ")}` });
   }

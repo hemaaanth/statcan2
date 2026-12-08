@@ -9,7 +9,7 @@
  */
 import type { ChartType, CubeDimension, CubeInfo, CubeMember, DimensionSel, TimeWindow, Transform, ViewSpec } from "../spec.ts";
 import { acronym, TIME_ASK, type Intent } from "./intent.ts";
-import { chatJson, hasOpenAi, MODELS, type LlmUsage } from "./openai.ts";
+import { chatJson, hasOpenAi, llmErrorCode, MODELS, type LlmUsage } from "./openai.ts";
 import { PROVINCES } from "./places.ts";
 import { TIME_WORDS, TRANSFORM_WORDS } from "./hybrid.ts";
 import { fold, tokens } from "./text.ts";
@@ -595,7 +595,7 @@ export async function selectMembers(cube: CubeInfo, ctx: MemberContext, signal?:
     return { ...v, usage, why };
   } catch (e) {
     if (signal?.aborted) throw e;
-    return { selection: base, dropped: [], error: (e as Error).message, usage: (e as { usage?: LlmUsage }).usage, why };
+    return { selection: base, dropped: [], error: llmErrorCode(e), usage: (e as { usage?: LlmUsage }).usage, why };
   }
 }
 

@@ -6,7 +6,7 @@
  */
 import type { TableDoc } from "./backend.ts";
 import { SYN, TIME_ASK, type Intent } from "./intent.ts";
-import { chatJson, DEFAULT_MODEL, hasOpenAi, MODELS, type LlmUsage } from "./openai.ts";
+import { chatJson, DEFAULT_MODEL, hasOpenAi, llmErrorCode, MODELS, type LlmUsage } from "./openai.ts";
 import { docHasPlace, freshness, tokensOf } from "./hybrid.ts";
 import { fold, tokens } from "./text.ts";
 import type { Coord } from "./memindex.ts";
@@ -406,6 +406,6 @@ export async function pickAndBind(q: string, intent: Intent, slate: string[], do
     return { bind: b, usage, failed, cards };
   } catch (e) {
     if (signal?.aborted) throw e;
-    return { bind: fallback(), error: (e as Error).message, usage: (e as { usage?: LlmUsage }).usage, failed, cards };
+    return { bind: fallback(), error: llmErrorCode(e), usage: (e as { usage?: LlmUsage }).usage, failed, cards };
   }
 }

@@ -12,6 +12,13 @@ export interface Parts {
 }
 export function parts(state: RenderState): Parts;
 export function planAngles(plan: PlanResult | null, view?: ViewResult | null): Angles | null;
+/** The angle a click names, or null when the bar belongs to another question than `q` (or the text in the box). */
+export function liveAngle(angles: Angles | null | undefined, i: number, q: string, box?: string | null): Angles["items"][number] | null;
+/** Fetch the angle's view first; move `active` and commit only on success. */
+export function switchAngle<V>(angles: Angles | null | undefined, i: number, deps: {
+  post: (spec: ViewSpec) => Promise<V>; begin: () => number; current: (id: number) => boolean;
+  commit: (view: V, spec: ViewSpec) => void; fail: (message: string) => void;
+}): Promise<"ok" | "failed" | "dropped" | "stale">;
 export function specHref(q: string, spec: ViewSpec): string;
 export function sanitizeNote(input: unknown): string;
 export function statcanZipUrl(pid: string): string;

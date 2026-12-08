@@ -14,7 +14,7 @@ import { parseId, routeId } from "./idroute.ts";
 import { heuristicIntent, llmIntent, readModelTime, type Intent } from "./intent.ts";
 import { bindSelection, buildSpec, checkAsk, describeSelection, freshSiblings, hardIssue, headlineSelection, heuristicSelect, needsModelWhy, relaxSelection, repairAsk,
   secondCallWhy, selectionFromSpec, selectMembers, specFromCoordinate, type MemberContext, type Selection } from "./members.ts";
-import { hasOpenAi, totalUsage, type LlmUsage } from "./openai.ts";
+import { hasOpenAi, llmErrorCode, totalUsage, type LlmUsage } from "./openai.ts";
 import { pickAndBind, promote, TIER_TEXT, type Bind } from "./picker.ts";
 import { tokens } from "./text.ts";
 import type { Coord } from "./memindex.ts";
@@ -72,11 +72,17 @@ interface Attempt { pid: string; spec: ViewSpec; view?: ViewResult; summary: Vie
   /** Passed the verifier (no hard issue) / passed the ask guard with no soft issue. */
   verified?: boolean; clean?: boolean; scope?: string }
 /** U2D: at most this many more views after the first hard verifier failure. */
-const VERIFY_RETRIES = () => Number(process.env.STATCAN_VERIFY_RETRIES ?? 1);
+const VERIFY_RETRIES = () => intEnv("STATCAN_VERIFY_RETRIES", 1);
 /** Members LLM calls per query: the first plus one retry. Past the cap, candidates keep the deterministic selection. */
-export const MEMBERS_CALLS = () => Number(process.env.STATCAN_MEMBERS_CALLS ?? 2);
+export const MEMBERS_CALLS = () => intEnv("STATCAN_MEMBERS_CALLS", 2);
+/** A non-negative integer from the env; unset, empty, non-numeric or negative gives the default (never NaN, so a cap holds). */
+export function intEnv(name: string, def: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw || !/^\d+$/.test(raw)) return def;
+  return Number(raw);
+}
 /** U2D: the least extra wait for verified alternatives when the main answer failed. */
-const ALT_MIN_WAIT_MS = () => Number(process.env.STATCAN_ALT_MIN_WAIT_MS ?? 600);
+const ALT_MIN_WAIT_MS = () => intEnv("STATCAN_ALT_MIN_WAIT_MS", 600);
 
 /** U2D: an alternative's label says what the chart actually shows: table title, then its series (or its fixed members). */
 export function altLabel(title: string, view: ViewResult | undefined, scope = ""): string {
@@ -232,7 +238,7 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
     } catch (e) {
       if (signal?.aborted) throw e;
       call((e as { usage?: LlmUsage }).usage);
-      step("rewrite_error", (e as Error).message.slice(0, 200), "rule");
+      step("rewrite_error", llmErrorCode(e), "rule");
     }
     lap("rewrite", tw);
   }
@@ -265,7 +271,7 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
   lap("pick_and_bind", tp);
   call(pb.failed);
   call(pb.usage);
-  if (pb.error) step("bind_error", pb.error.slice(0, 200), "rule");
+  if (pb.error) step("bind_error", pb.error, "rule");
   const b = pb.bind;
   const modelBound = Boolean(pb.usage) && !pb.error && b.pick.source === "openai";
   if (modelBound) planner = "openai";
@@ -420,7 +426,7 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
     }
     if (m.why) step("members_why", `${pid}: ${m.why}`, "rule");
     if (m.dropped.length) step("members_dropped", `${pid}: ${m.dropped.join("; ")}`, "rule");
-    if (m.error) step("members_error", m.error.slice(0, 200), "rule");
+    if (m.error) step("members_error", m.error, "rule");
     for (const n of m.selection.notes) step("members_note", `${pid}: ${n}`, "rule");
     step("members", `${pid}: ${describeSelection(cube, m.selection)}`, m.selection.source === "openai" ? "openai" : "rule");
     return m;

@@ -3,7 +3,7 @@ import { initBuilder } from "./builder.js";
 import { screenshotSpec, clearChart, drawChart } from "./chart.js";
 import { PUBLIC_ORIGIN } from "./export-layout.js";
 import { typingDemo } from "./demo.js";
-import { decodeSpec, encodeSpec, parts, planAngles, portableSpec } from "./render.js";
+import { decodeSpec, encodeSpec, liveAngle, parts, planAngles, portableSpec, switchAngle } from "./render.js";
 
 const $ = (id) => document.getElementById(id);
 const els = { q: $("q"), head: $("head"), chart: $("chart"), blank: $("blank"), rail: $("rail"), builder: $("builder"), toggle: $("builder-toggle"),
@@ -79,6 +79,7 @@ async function plan(q, { push = false } = {}) {
   state.view = null;
   history[push ? "pushState" : "replaceState"](null, "", url());
   state.view = shown; // the old chart stays on screen until the new one arrives
+  retireAngles();
   if (!q.trim()) { Object.assign(state, { plan: null, spec: null, view: null, error: null, angles: null }); return paint(); }
   planCtrl = new AbortController();
   let body;
@@ -101,8 +102,17 @@ async function plan(q, { push = false } = {}) {
   setView(body.view ?? null);
 }
 
-/** A new chart (or none): show it and write its resolved spec into the current history entry. */
-function setView(view) {
+/**
+ * The bar on screen belongs to the previous question: drop it from state and disable its links until the new plan
+ * paints, so a click on it can neither cancel this search nor pair the new `q` with the old question's chart.
+ */
+function retireAngles() {
+  state.angles = null;
+  for (const a of document.querySelectorAll("a[data-angle-idx]")) { a.setAttribute("aria-disabled", "true"); a.tabIndex = -1; }
+}
+
+/** A new chart (or none): show it and write its resolved spec into the current history entry (a new one if `push`). */
+function setView(view, { push = false } = {}) {
   state.view = view;
   state.pending = false;
   // The builder edits this spec and posts it back, so it must be one the server accepts (no empty `in`).
@@ -110,7 +120,7 @@ function setView(view) {
   // The main answer's angle is named by its chart title once that chart lands.
   const a = state.angles?.items[state.angles.active];
   if (view && a && a.label == null) a.label = view.title;
-  history.replaceState(hist(), "", url());
+  history[push ? "pushState" : "replaceState"](hist(), "", url());
   paint();
 }
 
@@ -124,23 +134,39 @@ els.q.form.addEventListener("submit", (e) => { e.preventDefault(); clearTimeout(
 // ---------------------------------------------------------------- angles: the switcher bar and the need_more picker
 
 /**
- * Show angle `i` of the current question in place: POST its spec to /api/v1/view and push `?q=&s=`, so Back returns
- * to the previous angle. Every angle stays in the bar; the clicked one becomes active when its chart lands.
+ * Show angle `i` of the current question in place (render.js switchAngle): POST its spec to /api/v1/view, and only when
+ * the chart lands make it active and push `?q=&s=`, so Back returns to the previous angle. Until then the last good
+ * chart, the active angle and the URL stay; on failure they stay and the error shows. A stale bar (render.js liveAngle)
+ * does nothing: it never aborts the plan in flight. Keyboard focus follows to the angle's cell in the new bar.
  */
-function pickAngle(i) {
-  const a = state.angles?.items[i];
-  if (!a) return;
-  planCtrl?.abort();
+function pickAngle(i, link) {
+  const angles = state.angles;
+  if (!liveAngle(angles, i, state.q, els.q.value)) return;
+  if (i === angles.active && state.view && !state.edited) return;
   clearTimeout(planTimer);
   clearTimeout(viewTimer);
-  if (i === state.angles.active && state.view && !state.edited) return;
-  state.angles.active = i;
-  state.spec = portableSpec(a.spec);
-  state.edited = false;
-  state.pending = true;
-  state.error = null;
-  history.pushState(hist(), "", url());
-  runView(++seq);
+  const refocus = link === document.activeElement;
+  const focusCell = () => {
+    if (!refocus || (document.activeElement && document.activeElement !== document.body)) return;
+    (els.head.querySelector(`a[data-angle-idx="${i}"]`) ?? els.blank.querySelector(`a[data-angle-idx="${i}"]`))?.focus();
+  };
+  link.setAttribute("aria-busy", "true");
+  return switchAngle(angles, i, {
+    begin: () => ++seq,
+    current: (id) => id === seq && state.angles === angles,
+    post: async (spec) => {
+      viewCtrl?.abort();
+      viewCtrl = new AbortController();
+      busy(1);
+      try { return await postView(spec, viewCtrl.signal); } finally { busy(-1); }
+    },
+    commit: (view, spec) => {
+      Object.assign(state, { spec, edited: false, error: null });
+      setView(view, { push: true });
+      focusCell();
+    },
+    fail: (message) => { state.error = message; paint(); focusCell(); },
+  }).finally(() => link.removeAttribute("aria-busy"));
 }
 
 // Only a plain left click switches in place. Middle, Cmd/Ctrl/Shift/Alt and right clicks keep the link's own behaviour
@@ -149,7 +175,7 @@ for (const el of [els.head, els.blank]) el.addEventListener("click", (e) => {
   const link = e.target.closest("a[data-angle-idx]");
   if (!link || e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
   e.preventDefault();
-  pickAngle(Number(link.dataset.angleIdx));
+  if (link.getAttribute("aria-disabled") !== "true") pickAngle(Number(link.dataset.angleIdx), link);
 });
 
 // ---------------------------------------------------------------- home: highlights and the typing demo
@@ -175,18 +201,24 @@ els.blank.addEventListener("click", (e) => { if (e.target.closest("[data-focus-q
 
 // ---------------------------------------------------------------- builder edits → view
 
+/** POST a spec to /api/v1/view; the view, or an Error with the server's message. */
+async function postView(spec, signal) {
+  const r = await fetch("/api/v1/view", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(spec), signal });
+  const body = await r.json().catch(() => ({}));
+  if (!r.ok) {
+    const d = body.details?.[0];
+    throw new Error(`${body.error ?? `view failed (${r.status})`}${d ? `: ${d.path?.join(".") ?? ""} ${d.message}` : ""}`);
+  }
+  return body;
+}
+
 async function runView(id = ++seq) {
   viewCtrl?.abort();
   viewCtrl = new AbortController();
   busy(1);
   let body;
   try {
-    const r = await fetch("/api/v1/view", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(state.spec), signal: viewCtrl.signal });
-    body = await r.json();
-    if (!r.ok) {
-      const d = body.details?.[0];
-      throw new Error(`${body.error ?? `view failed (${r.status})`}${d ? `: ${d.path?.join(".") ?? ""} ${d.message}` : ""}`);
-    }
+    body = await postView(state.spec, viewCtrl.signal);
   } catch (e) {
     if (e.name === "AbortError" || id !== seq) return;
     state.error = e.message; // the last good chart stays; the error shows in the header band
