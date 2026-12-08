@@ -28,7 +28,13 @@ ENV NODE_ENV=production HOST=:: PORT=3000 \
     STATCAN_CODESETS=/data/codesets/codeSets.json \
     STATCAN_EMBEDDINGS=/app/data/ref/table-embeddings.parquet \
     STATCAN_EMBED_MODEL_DIR=/app/models/bge-small-en-v1.5 \
-    STATCAN_VECTOR_INDEX=/app/data/ref/table-vectors-bge-small.f16
+    STATCAN_EMBED_THREADS=2
+# Search v2 build (tools/search_build/update.py --live DIR): mount DIR read-only at /search. live/current is a relative
+# symlink that update.py swaps atomically; the server opens the generation it finds at start.
+ENV STATCAN_ENRICH=/search/current/enriched_tables.jsonl \
+    STATCAN_MEMBER_INDEX=/search/current/coord_index.tsv \
+    STATCAN_ACRONYMS=/search/current/acronyms.json \
+    STATCAN_VECTOR_INDEX=/search/current/table-vectors-enriched-bge-small.f16
 EXPOSE 3000
 USER node
 CMD ["node", "src/index.ts"]

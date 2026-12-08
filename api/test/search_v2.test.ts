@@ -2,14 +2,17 @@
 // and the OpenAI key is removed so every LLM step takes its deterministic path.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import type { CubeDimension, CubeInfo, CubeMember, ViewResult, ViewSpec } from "../src/spec.ts";
 import type { SearchBackend, TableDoc } from "../src/search/backend.ts";
 import type { ViewOutcome } from "../src/view.ts";
 import { Bm25 } from "../src/search/bm25.ts";
 import { Embedder } from "../src/search/embed.ts";
 import { encodeVectorIndex, VectorIndex } from "../src/search/vectors.ts";
-import { guardPick, rerankPick } from "../src/search/picker.ts";
+import { bindFallbackModel, guardBind, guardPick, pickAndBind, rerankPick } from "../src/search/picker.ts";
 import { reasoningEffort } from "../src/search/openai.ts";
 import { declineRules, heuristicIntent, parseIndexBase, parseTime, readModelTime, acronymTopic } from "../src/search/intent.ts";
 import { Gazetteer } from "../src/search/places.ts";
@@ -19,7 +22,10 @@ import { floorFor, judge, pruneEmpty, specKey, summarize } from "../src/search/v
 import { capWithin, censusTopic, freqPrior, freshness, headlinePrior, mergeRanked, rerank, rrf, strongMatch } from "../src/search/hybrid.ts";
 import { getCatalog } from "../src/search/catalog.ts";
 import { parseId } from "../src/search/idroute.ts";
-import { sameCompare, sameGeo, searchPlan, visibleKey } from "../src/search/engine.ts";
+import { mergeBind, sameCompare, sameGeo, searchPlan, visibleKey } from "../src/search/engine.ts";
+import { verifyView } from "../src/search/verify.ts";
+import { unaskedPick } from "../src/search/members.ts";
+import type { Coord } from "../src/search/memindex.ts";
 import { tokens } from "../src/search/text.ts";
 
 delete process.env.OPENAI_API_KEY;
@@ -318,7 +324,7 @@ test("engine: stale table is rejected, stale member recovered with defaults, alt
     return "2026-06-01";
   }, { [stale.pid]: { search_title: "Dairy farm milk production" } });
   const r = await searchPlan(b, "dairy farm milk production");
-  assert.equal(r.status, "ok");
+  assert.equal(r.status, "ok", JSON.stringify(r.steps, null, 0) + r.reason);
   assert.equal(r.spec!.layers[0].pid, fresh.pid);
   const ends = r.steps.filter((s) => s.question === "validation").map((s) => s.answer);
   assert.ok(ends.some((a) => a.startsWith(`${stale.pid} `) && /stale/.test(a)), ends.join("\n"));
@@ -528,4 +534,223 @@ test("reasoning effort: gpt-5.x uses none, older gpt-5 uses minimal, env overrid
   process.env.STATCAN_REASONING_EFFORT = "low";
   assert.equal(reasoningEffort("gpt-5.4-mini"), "low");
   if (prev === undefined) delete process.env.STATCAN_REASONING_EFFORT; else process.env.STATCAN_REASONING_EFFORT = prev;
+});
+
+// ---------------------------------------------------------------- U2E: one pick_and_bind call
+
+/** Run `fn` with a fake Cerebras key and a stubbed chat endpoint; `answer(body)` returns the model's JSON (or an HTTP error). */
+async function withModel<T>(answer: (body: { model: string; messages: { content: string }[] }) => unknown, fn: (calls: string[]) => Promise<T>,
+  env: Record<string, string> = {}): Promise<T> {
+  const saved = { ...process.env };
+  const realFetch = globalThis.fetch;
+  const calls: string[] = [];
+  Object.assign(process.env, { CEREBRAS_API_KEY: "test-key", STATCAN_BIND_MODEL: "cerebras:gpt-oss-120b", ...env });
+  globalThis.fetch = (async (url: string, init: { body: string }) => {
+    const body = JSON.parse(init.body);
+    calls.push(`${url} ${body.model}`);
+    const a = answer(body);
+    if (typeof a === "number") return new Response(JSON.stringify({ error: { message: "down" } }), { status: a });
+    return new Response(JSON.stringify({ choices: [{ message: { content: JSON.stringify(a) } }], usage: { prompt_tokens: 100, completion_tokens: 20 } }));
+  }) as typeof fetch;
+  try { return await fn(calls); } finally {
+    globalThis.fetch = realFetch;
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+}
+const coord = (pid: string, dimId: number, memberId: number, label: string): Coord =>
+  ({ pid, dimId, dimName: `Dim ${dimId}`, memberId, label, path: label, terminated: false, total: false, depth: 0, score: 1, phrase: label });
+const bindAnswer = (x: Record<string, unknown>) => ({ action: "chart", pid: "none", geo: null, transform: "none", since: null, member_picks: [], alt_pids: [], reason: "", ...x });
+
+test("pick_and_bind: one call returns table, members and alternatives; ids are guarded and no PID digits reach the model", async () => {
+  nextId = 2000;
+  const wage = wageCube();
+  const lfs = cube("14100287", "Labour force characteristics, monthly", [geo(), dim(2, "Characteristics", "category", [member("Unemployment rate")])]);
+  const cpi = cube("18100004", "Consumer Price Index, monthly", [geo(), dim(2, "Products", "category", [member("All-items")])]);
+  const docs = new Map([wage, lfs, cpi].map((c) => [c.pid, doc(c)]));
+  const women = wage.dimensions[2].members[2];
+  const coords = new Map([[wage.pid, [coord(wage.pid, 3, women.id, "Women+")]]]);
+  const intent = heuristicIntent("average hourly wages of women", new Gazetteer(new Map()));
+  const slate = [lfs.pid, wage.pid, cpi.pid];
+  const r = await withModel((body) => {
+    const user = body.messages[1].content;
+    assert.ok(!/\d{8}/.test(user), "PID digits in model input");
+    assert.ok(user.includes(`d3=m${women.id}`), "carried coordinate ids on the card");
+    return bindAnswer({ pid: "c1", member_picks: [{ dim: "d3", members: [`m${women.id}`, "m999999"] }], alt_pids: ["c0", "c2", "c9"], transform: "pct_change_yoy" });
+  }, async (calls) => {
+    const out = await pickAndBind("average hourly wages of women", intent, slate, docs, coords);
+    assert.equal(calls.length, 1);
+    return out;
+  });
+  assert.equal(r.bind.action, "chart");
+  assert.equal(r.bind.pick.primary, wage.pid);
+  assert.deepEqual([...r.bind.members], [[3, [women.id]]]);
+  assert.ok(r.bind.pick.dropped.some((d) => d.includes("m999999")) && r.bind.pick.dropped.includes("c9"));
+  assert.deepEqual(r.bind.pick.alternatives.map((a) => a.pid), [lfs.pid, cpi.pid]);
+  assert.equal(r.bind.transform, "pct_change_yoy");
+  assert.equal(r.usage?.label, "pick_and_bind");
+});
+
+test("pick_and_bind: Cerebras failure retries once on OpenAI; no OpenAI key means the rerank order", async () => {
+  nextId = 2100;
+  const a = cube("14100287", "Labour force characteristics, monthly", [geo()]);
+  const b = cube("14100064", "Employee wages by industry", [geo()]);
+  const docs = new Map([a, b].map((c) => [c.pid, doc(c)]));
+  const intent = heuristicIntent("unemployment", new Gazetteer(new Map()));
+  const answer = (body: { model: string }) => (body.model === "gpt-oss-120b" ? 503 : bindAnswer({ pid: "c1" }));
+  const r = await withModel(answer, async (calls) => {
+    const out = await pickAndBind("unemployment", intent, [a.pid, b.pid], docs, new Map());
+    assert.equal(calls.length, 2);
+    assert.ok(calls[1].includes("api.openai.com"));
+    return out;
+  }, { OPENAI_API_KEY: "test-openai" });
+  assert.equal(r.bind.pick.primary, b.pid);
+  assert.ok(r.failed && r.usage);
+  const r2 = await withModel(answer, () => pickAndBind("unemployment", intent, [a.pid, b.pid], docs, new Map()));
+  assert.equal(r2.bind.pick.primary, a.pid);
+  assert.ok(r2.error);
+  assert.equal(bindFallbackModel("gpt-5.4-mini"), null);
+});
+
+test("guardBind: action, transform and since are checked; clarify keeps alternatives and no primary", () => {
+  const shown = ["14100287", "14100064"];
+  const g = guardBind(bindAnswer({ action: "clarify", pid: "c0", alt_pids: ["c0", "c1"], transform: "bogus", since: "last year", geo: "null" }) as never, shown, new Map());
+  assert.equal(g.action, "clarify");
+  assert.equal(g.pick.primary, null);
+  assert.equal(g.transform, null);
+  assert.equal(g.since, null);
+  assert.equal(g.geo, null);
+  assert.deepEqual(g.pick.alternatives.map((a) => a.pid), shown);
+  assert.equal(guardBind(bindAnswer({ pid: "c7" }) as never, shown, new Map()).action, "clarify");
+  assert.equal(guardBind(bindAnswer({ pid: "c1", since: "2019-03" }) as never, shown, new Map()).since, "2019-03");
+});
+
+test("mergeBind: a place, time or transform the rules read always wins; the model only fills gaps", () => {
+  const gaz = new Gazetteer(new Map());
+  const h = heuristicIntent("housing starts", gaz);
+  const m = mergeBind(h, { geo: "provinces", since: "2015", transform: "pct_change_yoy" }, gaz);
+  assert.equal(m.geo_scope, "by_province");
+  assert.equal(m.time?.from?.slice(0, 4), "2015");
+  assert.equal(m.transform, "pct_change_yoy");
+  const h2 = heuristicIntent("housing starts year over year since 2010", gaz);
+  assert.ok(h2.time && h2.transform && h2.transform !== "level", JSON.stringify(h2));
+  const m2 = mergeBind(h2, { geo: null, since: "2015", transform: "index_first" }, gaz);
+  assert.equal(m2.time, h2.time);
+  assert.equal(m2.transform, h2.transform);
+});
+
+test("unaskedPick: the model may not narrow a headline dimension to a member the query never names", () => {
+  nextId = 2200;
+  const c = cube("34100158", "Housing starts by type of dwelling", [geo(),
+    dim(2, "Type of dwelling", "category", [member("Total units", { roles: ["total"] }), member("Single-detached"), member("Apartment")]),
+    dim(3, "Market", "category", [member("All markets", { roles: ["total"] }), member("Rental"), member("Homeowner")])]);
+  const ctx = ctxFor("housing starts");
+  const base = heuristicSelect(c, ctx);
+  const [, single, apt] = c.dimensions[1].members;
+  assert.match(unaskedPick(c, ctx, base, 2, [single.id]) ?? "", /unasked pick Type of dwelling=Single-detached/);
+  assert.equal(unaskedPick(c, ctxFor("apartment housing starts"), heuristicSelect(c, ctxFor("apartment housing starts")), 2, [apt.id]), null);
+  assert.equal(unaskedPick(c, ctx, base, 2, [c.dimensions[1].members[0].id]), null); // the total is always fine
+  assert.equal(unaskedPick(c, ctx, base, 1, [c.dimensions[0].members[1].id]), null); // geography is the place logic's job
+});
+
+// ---------------------------------------------------------------- U2E: verifier checks
+
+function view(series: { name: string; unit?: string; fam: string; geo?: string; dims?: [number, string][]; end?: string | null; pid?: string }[], title = "T"): ViewResult {
+  return { title, subtitle: "", series: series.map((s) => ({
+    hidden: false, name: s.name, unit: s.unit ?? "", unit_family: s.fam, pid: s.pid ?? "1", layer: 0,
+    coordinate: [[1, s.geo ?? "Canada"] as [number, string], ...(s.dims ?? [])].map(([d, l]) => ({ dimension_id: d, dimension: String(d), member_ids: [1], label: l })),
+    points: s.end === null ? [["2020-01-01", "2020-01-01", null]] : [["2020-01-01", "2020-01-01", 1], [s.end ?? "2026-06-01", s.end ?? "2026-06-01", 2]],
+  })) } as unknown as ViewResult;
+}
+const fresh = floorFor({ census: false, historical: false });
+const gaz0 = new Gazetteer(new Map());
+
+test("verifier: time spent is never read as dollars; dollars asked on a count chart is a hard fail", () => {
+  const c = cube("45100014", "Time use: average time spent on activities", [geo(), dim(2, "Activity", "category", [member("Housework")])], { unit_families: ["time"] });
+  const timeQ = "how much time do people spend on housework";
+  assert.deepEqual(verifyView(view([{ name: "Housework", unit: "Minutes", fam: "time" }]), c, heuristicIntent(timeQ, gaz0), timeQ, fresh), []);
+  const moneyQ = "household spending on food";
+  const iss = verifyView(view([{ name: "Food", unit: "Number", fam: "count" }]), c, heuristicIntent(moneyQ, gaz0), moneyQ, fresh);
+  assert.ok(iss.some((x) => x.check === "unit" && x.hard), JSON.stringify(iss));
+  assert.deepEqual(verifyView(view([{ name: "Food", unit: "Dollars", fam: "currency" }]), c, heuristicIntent(moneyQ, gaz0), moneyQ, fresh), []);
+});
+
+test("verifier: a growth transform over a series that is already a percent change is a hard fail (double transform)", () => {
+  const c = cube("36100104", "Gross domestic product, expenditure-based", [geo(), dim(2, "Prices", "category", [member("Chained dollars")])]);
+  const q = "gdp growth year over year";
+  const intent = { ...heuristicIntent(q, gaz0), transform: "pct_change_yoy" as const };
+  const twice = verifyView(view([{ name: "Percentage change, quarterly", unit: "Percent", fam: "percent" }]), c, intent, q, fresh);
+  assert.ok(twice.some((x) => x.check === "transform" && x.hard), JSON.stringify(twice));
+  assert.deepEqual(verifyView(view([{ name: "Gross domestic product at market prices", unit: "Dollars", fam: "currency" }]), c, intent, q, fresh)
+    .filter((x) => x.check === "transform"), []);
+});
+
+test("verifier: each compared side needs its own plotted series with data", () => {
+  const c = cube("14100064", "Employee wages by industry", [geo(), dim(3, "Sex", "category", [member("Men+"), member("Women+")])], { unit_families: ["currency"] });
+  const q = "wages men vs women";
+  const intent = heuristicIntent(q, gaz0);
+  assert.ok(intent.compare && intent.compare.length === 2, JSON.stringify(intent.compare));
+  const both = view([{ name: "Men+", fam: "currency", dims: [[3, "Men+"]] }, { name: "Women+", fam: "currency", dims: [[3, "Women+"]] }]);
+  assert.deepEqual(verifyView(both, c, intent, q, fresh).filter((x) => x.check === "comparison"), []);
+  const one = view([{ name: "Men+", fam: "currency", dims: [[3, "Men+"]] }]);
+  assert.ok(verifyView(one, c, intent, q, fresh).some((x) => x.check === "comparison" && x.hard));
+  const empty = view([{ name: "Men+", fam: "currency", dims: [[3, "Men+"]] }, { name: "Women+", fam: "currency", dims: [[3, "Women+"]], end: null }]);
+  assert.ok(verifyView(empty, c, intent, q, fresh).some((x) => x.check === "comparison" && x.hard && /no data/.test(x.text)));
+});
+
+// ---------------------------------------------------------------- U2E: declines always offer verified alternatives
+
+test("engine: one model call answers; clarify and refuse return need_more with 3-5 verified alternatives; out of scope has none", async () => {
+  const { all, fresh: freshCube } = engineFixture();
+  const b = memBackend(all, (pid) => (pid === "32100001" || pid === "32100247" ? "2017-01-01" : "2026-06-01"));
+  const idOf = (user: string, title: string) => [...user.matchAll(/c(\d+): ([^\n]*)/g)].find((m) => m[2].includes(title))?.[1];
+  const ok = await withModel((body) => bindAnswer({ pid: `c${idOf(body.messages[1].content, "Milk production and utilization")}` }),
+    () => searchPlan(b, "dairy farm milk production"));
+  assert.equal(ok.status, "ok", ok.reason);
+  assert.equal(ok.spec!.layers[0].pid, freshCube.pid);
+  assert.equal(ok.usage.calls.length, 1);
+  assert.equal(ok.usage.calls[0].label, "pick_and_bind");
+  for (const action of ["clarify", "refuse"]) {
+    const r = await withModel(() => bindAnswer({ action, reason: "no exact table" }), () => searchPlan(b, "dairy farm milk production"));
+    assert.equal(r.status, "need_more", `${action}: ${r.reason}`);
+    assert.ok(r.alternatives.length >= 3 && r.alternatives.length <= 5, `${action}: ${r.alternatives.length}`);
+    const pids = r.alternatives.map((a) => a.spec.layers[0].pid);
+    assert.equal(new Set(pids).size, pids.length);
+    assert.ok(!pids.includes("32100001") && !pids.includes("32100247"), "stale tables are never offered");
+    assert.ok(r.alternatives.every((a) => a.label.length > 0));
+    assert.equal(r.usage.calls.length, 1);
+  }
+  const out = await withModel(() => { throw new Error("no model call for out-of-scope queries"); }, () => searchPlan(b, "why did milk production go up"));
+  assert.equal(out.status, "no_match");
+  assert.equal(out.alternatives.length, 0);
+});
+
+// ---------------------------------------------------------------- U2E: member-level auto-acronyms (tools/search_build/acronyms.py)
+
+const python = spawnSync("python3", ["--version"]).status === 0;
+test("acronym builder: member labels give acronyms (npr, ulc); title acronyms win; stopwords and real words never trigger", { skip: !python }, () => {
+  const dir = mkdtempSync(join(tmpdir(), "acr-"));
+  const titles = ["Consumer Price Index, monthly", "Farm Input Price Index, quarterly", "Labour Force Survey estimates by age",
+    "Population estimates, quarterly", "Labour productivity and related measures", "Demographic estimates by age and sex", "Hours worked by industry"];
+  writeFileSync(join(dir, "cards.jsonl"), titles.map((t, i) => JSON.stringify({ pid: String(10000000 + i), title: t, survey: i === 2 ? "Labour Force Survey" : "" })).join("\n"));
+  const rows: string[] = [];
+  titles.forEach((_, i) => {
+    const pid = String(10000000 + i);
+    for (const label of ["Non-permanent residents", "Unit labour cost", "Average grain elevator", "Holocaust related studies", "Other non-permanent residents"])
+      rows.push([pid, "2", String(rows.length + 1), label, "", "", "0", "0", "0", "count", "", "2026-01-01", "1"].join("\t"));
+  });
+  writeFileSync(join(dir, "coords.tsv"), rows.join("\n") + "\n");
+  const script = new URL("../../tools/search_build/acronyms.py", import.meta.url).pathname;
+  const r = spawnSync("python3", ["-I", "-B", script, "--cards", join(dir, "cards.jsonl"), "--coords", join(dir, "coords.tsv"), "--out", join(dir, "acr.json")], { encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  const acr = JSON.parse(readFileSync(join(dir, "acr.json"), "utf8")) as Record<string, { expansion: string; source?: string }>;
+  assert.match(acr.npr?.expansion ?? "", /non.permanent residents/i);
+  assert.equal(acr.npr.source, "member");
+  assert.match(acr.ulc?.expansion ?? "", /unit labour cost/i);
+  assert.match(acr.cpi?.expansion ?? "", /consumer price index/i);
+  assert.match(acr.fipi?.expansion ?? "", /farm input price index/i);
+  assert.match(acr.lfs?.expansion ?? "", /labour force survey/i);
+  assert.equal(acr.age, undefined); // a real catalog word
+  assert.equal(acr.hrs, undefined); // an everyday abbreviation
+  assert.equal(acr.onpr, undefined); // starts with a filler word
 });

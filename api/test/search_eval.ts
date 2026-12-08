@@ -54,9 +54,11 @@ function toResult(r: EngineResult): Record<string, unknown> {
   return {
     status: chart ? "chart" : "decline", plan_status: r.status, reason: r.reason ?? null, caveat: null,
     primary: chart ? summarizeView(r.checked, r.spec) : null,
-    alternatives: chart ? r.alternatives.map((a, i) => summarizeView(r.alternativeViews?.[i], a.spec)) : [],
+    // U2E: need_more answers carry verified alternatives too (the 1-Click metric grades them).
+    alternatives: r.alternatives.map((a, i) => summarizeView(r.alternativeViews?.[i], a.spec)),
     alt_labels: r.alternatives.map((a) => a.label),
     stages, total_ms: total, cost_usd: r.usage.usd, tokens: { input: r.usage.input, cached: r.usage.cached, output: r.usage.output },
+    n_llm_calls: r.usage.calls.length,
     llm_calls: r.usage.calls.map((c) => ({ label: c.label ?? null, model: c.model, ms: Math.round(c.ms), input: c.input, output: c.output })),
     planner: r.planner, spec: r.spec ?? null, steps: r.steps,
     // Full trace: rule / intent / merged ranked lists, picker slate, reserve, per-candidate verdicts and

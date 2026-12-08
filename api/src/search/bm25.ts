@@ -7,7 +7,7 @@
 import type { TableDoc } from "./backend.ts";
 import { tokens } from "./text.ts";
 
-export const FIELDS = { title: 3.0, meta: 1.2, members: 1.0, notes: 0.15 } as const;
+export const FIELDS = { title: 3.0, aliases: Number(process.env.STATCAN_ALIAS_WEIGHT) || 2.0, meta: 1.2, members: 1.0, notes: 0.15 } as const;
 type Field = keyof typeof FIELDS;
 const FIELD_NAMES = Object.keys(FIELDS) as Field[];
 const K1 = 1.2;
@@ -20,6 +20,7 @@ export const tableNumberOf = (pid: string) => `${pid.slice(0, 2)}-${pid.slice(2,
 export function fieldText(d: TableDoc): Record<Field, string> {
   return {
     title: d.search_title || d.title,
+    aliases: (d.search_aliases ?? "").replaceAll(" | ", " "),
     meta: [d.subjects.join(" "), d.surveys.join(" "), d.search_dimensions.replaceAll(" | ", " "), d.cansim_id ?? "", tableNumberOf(d.pid)].join(" "),
     members: d.search_members.replaceAll(" | ", " "),
     notes: d.search_notes.replaceAll(" | ", " "),
@@ -84,7 +85,7 @@ export class Bm25 {
   }
 
   /** Top-k tables for a query. Scores are BM25 x coverage boost x priors. */
-  search(q: string, opts: { k?: number; geoLevels?: string[]; prior?: boolean } = {}): { pid: string; score: number }[] {
+  search(q: string, opts: { k?: number; geoLevels?: string[]; prior?: boolean; only?: (d: TableDoc) => boolean } = {}): { pid: string; score: number }[] {
     const k = opts.k ?? 100;
     const qt = [...new Set(tokens(q))];
     if (!qt.length) return [];
@@ -116,6 +117,7 @@ export class Bm25 {
     const out: { i: number; s: number }[] = [];
     for (let i = 0; i < n; i++) {
       if (score[i] <= 0) continue;
+      if (opts.only && !opts.only(this.docs[i])) continue;
       let s = score[i] * (0.4 + hits[i] / qt.length) ** 1.5;
       if (usePrior) {
         s *= this.prior[i];

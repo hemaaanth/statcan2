@@ -8,6 +8,7 @@ import type { Catalog } from "./catalog.ts";
 import { BGE_QUERY_PREFIX, type Embedder } from "./embed.ts";
 import { PROVINCES } from "./places.ts";
 import { fold, tokens } from "./text.ts";
+import { tierPenalty } from "./enrich.ts";
 
 export const POOL_K = 40;
 export const SHOW_N = 15;
@@ -24,6 +25,8 @@ export interface RetrievalInput {
   core: string[];
   /** The query is about a census-only topic or asks for the census: no cap on 2021 Census tables. */
   censusOk?: boolean;
+  /** U2B: the raw query (tier unlock words). */
+  q?: string;
 }
 
 /** 2021 Census snapshot tables allowed in the pool and in the shown list, unless the query is census-type. There are
@@ -51,7 +54,7 @@ export interface Retrieval {
   pool: string[];
   ranked: Ranked[];
   semantic: "local" | "openai" | "none";
-  ms: { embed: number; bm25: number; vector: number; fuse: number; rerank: number };
+  ms: { embed: number; bm25: number; vector: number; fuse: number; rerank: number; members?: number };
 }
 
 export function rrf(lists: string[][], weights: number[], k = RRF_K): string[] {
@@ -94,7 +97,7 @@ export class QueryVectors {
 export type ExtraSemantic = (phrase: string, k: number) => Promise<string[]>;
 
 export async function retrieve(cat: Catalog, input: RetrievalInput, qv: QueryVectors, extra?: ExtraSemantic): Promise<Retrieval> {
-  const ms = { embed: 0, bm25: 0, vector: 0, fuse: 0, rerank: 0 };
+  const ms: Retrieval["ms"] = { embed: 0, bm25: 0, vector: 0, fuse: 0, rerank: 0 };
   const phrases = [...new Set(input.phrases.map((p) => p.trim()).filter(Boolean))].slice(0, 5);
   const levels = input.byProvince || input.places.some((p) => PROVINCES.includes(p)) ? ["province"] : undefined;
   const lists: string[][] = [];
@@ -118,6 +121,20 @@ export async function retrieve(cat: Catalog, input: RetrievalInput, qv: QueryVec
     else if (extraLists[i]?.length) { lists.push(extraLists[i].filter((pid) => cat.byPid.has(pid))); weights.push(w); }
     ms.vector += performance.now() - t1;
   });
+  // U2B: direct non-geography member search, one more RRF list.
+  if (cat.members && phrases[0]) {
+    const t1 = performance.now();
+    lists.push(cat.members.search(input.q && phrases.length === 1 ? input.q : phrases[0], 100).map((r) => r.pid).filter((p) => cat.byPid.has(p)));
+    weights.push(Number(process.env.STATCAN_MEMBER_W) || 0.6);
+    ms.members = performance.now() - t1;
+  }
+  // U2B: headline-only BM25 list over the widest phrase, so the official headline table enters the pool for short queries.
+  if (HEAD_W && cat.docs[0]?.tier !== undefined && phrases.length) {
+    const t1 = performance.now();
+    lists.push(cat.bm25.search(phrases[phrases.length - 1], { k: 30, geoLevels: levels, only: (d) => (d.tier ?? "").startsWith("headline") }).map((r) => r.pid));
+    weights.push(HEAD_W);
+    ms.bm25 += performance.now() - t1;
+  }
   // Named places: one more BM25 list with the place words, so tables that publish the place enter the pool.
   if (input.places.length && phrases[0]) {
     const t1 = performance.now();
@@ -173,10 +190,17 @@ export function strongMatch(cat: Catalog, r: Ranked, core: string[]): boolean {
 const docTokens = new WeakMap<TableDoc, Set<string>>();
 const docMembers = new WeakMap<TableDoc, string>();
 
+const titleTok = new WeakMap<TableDoc, Set<string>>();
+function titleTokens(d: TableDoc): Set<string> {
+  let s = titleTok.get(d);
+  if (!s) { s = new Set(tokens(`${d.search_title || d.title} ${TITLE_ALIASES ? d.search_aliases ?? "" : ""}`)); titleTok.set(d, s); }
+  return s;
+}
+
 export function tokensOf(d: TableDoc): Set<string> {
   let s = docTokens.get(d);
   if (!s) {
-    s = new Set(tokens(`${d.search_title || d.title} ${d.search_members.slice(0, 200_000)} ${d.search_dimensions}`));
+    s = new Set(tokens(`${d.search_title || d.title} ${d.search_aliases ?? ""} ${d.search_members.slice(0, 200_000)} ${d.search_dimensions}`));
     docTokens.set(d, s);
   }
   return s;
@@ -195,8 +219,14 @@ function membersOf(d: TableDoc): string {
 export function docHasPlace(d: TableDoc, label: string): boolean {
   const m = membersOf(d);
   const l = fold(label);
-  return m.includes(`| ${l} |`) || m.includes(`| ${l},`) || m.includes(`| ${l} (`);
+  // U2B: also "Ontario [35]" (labels with a bracketed geography code).
+  return m.includes(`| ${l} |`) || m.includes(`| ${l},`) || m.includes(`| ${l} (`) || m.includes(`| ${l} [`);
 }
+
+const HEAD_W = Number(process.env.STATCAN_HEAD_W ?? 0.6);
+const TITLE_ALIASES = process.env.STATCAN_TITLE_ALIASES === "1";
+const U2B_FRESH = process.env.STATCAN_U2B_FRESH !== "0";
+const TITLE_W = Number(process.env.STATCAN_TITLE_W ?? 0.6);
 
 export function freshness(d: TableDoc, now = new Date()): number {
   const y = now.getUTCFullYear();
@@ -206,6 +236,8 @@ export function freshness(d: TableDoc, now = new Date()): number {
   // Census 2021 profile tables are the latest census, but a current estimate (when one exists) should win.
   if (d.family === "census_2021") return 0.6;
   if (pm >= `${y - 2}-06-01` && pm <= today) return 1;
+  // U2B: annual tables (accounts, wages, GHG) are published 1-2 years after the reference year.
+  if (U2B_FRESH && /annual|occasional/i.test(d.frequency) && pm >= `${y - 3}-06-01` && pm <= today) return 1;
   return pm >= `${y - 3}-01-01` ? 0.6 : 0;
 }
 
@@ -252,7 +284,10 @@ export function rerank(cat: Catalog, pool: string[], input: RetrievalInput): Ran
     const geo = input.places.length ? input.places.filter((p) => docHasPlace(d, p)).length / input.places.length : nationalFit(d, input.byProvince);
     const fresh = freshness(d);
     const freq = freqPrior(d);
-    const head = headlinePrior(d, input.places.length > 0);
+    // U2B: title coverage (the headline table names the measure in its title; narrow tables match through members).
+    const tt = core.size && TITLE_W ? titleTokens(d) : undefined;
+    const tcov = tt ? [...core].filter((t) => tt.has(t)).length / core.size : 0;
+    const head = headlinePrior(d, input.places.length > 0) + tierPenalty(d, input.q ?? input.phrases.join(" ")) + TITLE_W * tcov;
     // Weights tuned on the dev split only: coverage, geography fit, freshness, frequency, headline, pool rank.
     out.push({ pid, cov, geo, fresh, freq, score: 2 * cov + 1.5 * geo + 0.6 * fresh + 1 * freq + head + 2 / (1 + r / 3) });
   });

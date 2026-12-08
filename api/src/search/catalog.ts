@@ -10,6 +10,8 @@ import { Bm25 } from "./bm25.ts";
 import { Embedder } from "./embed.ts";
 import { Gazetteer } from "./places.ts";
 import { VectorIndex } from "./vectors.ts";
+import { enrichDocs } from "./enrich.ts";
+import { getMemberIndex, type MemberIndex } from "./memindex.ts";
 
 export const DEFAULT_VECTOR_INDEX = join(dirname(fileURLToPath(import.meta.url)), "../../../data/ref/table-vectors-bge-small.f16");
 
@@ -21,6 +23,8 @@ export interface Catalog {
   gazetteer: Gazetteer;
   cansim: Map<string, string>;
   vectors?: VectorIndex;
+  /** U2B: non-geography member index (STATCAN_MEMBER_INDEX). */
+  members?: MemberIndex;
   /** Index coverage of the live catalog: tables with a bundled vector / all tables. */
   vectorCoverage: number;
   builtMs: number;
@@ -55,7 +59,7 @@ export function getCatalog(backend: SearchBackend): Promise<Catalog> {
   if (!c) {
     c = (async () => {
       const t = performance.now();
-      const docs = await backend.tables();
+      const docs = enrichDocs(await backend.tables());
       const byPid = new Map(docs.map((d) => [d.pid, d]));
       const cansim = new Map<string, string>();
       for (const d of docs) for (const id of (d.cansim_id ?? "").split(/[;, ]+/)) if (id && !cansim.has(id)) cansim.set(id, d.pid);
@@ -63,7 +67,7 @@ export function getCatalog(backend: SearchBackend): Promise<Catalog> {
       const covered = vectors ? docs.filter((d) => vectors.pos.has(d.pid)).length : 0;
       return {
         key: backend.key, docs, byPid, bm25: new Bm25(docs), gazetteer: Gazetteer.fromTables(docs), cansim,
-        vectors: covered ? vectors : undefined, vectorCoverage: docs.length ? covered / docs.length : 0,
+        vectors: covered ? vectors : undefined, members: getMemberIndex(docs), vectorCoverage: docs.length ? covered / docs.length : 0,
         builtMs: performance.now() - t,
       };
     })();

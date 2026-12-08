@@ -104,4 +104,4 @@ export const FOREIGN = /\b(germany|france|italy|spain|japan|china|india|mexico|b
 /** Case-sensitive short forms: "US unemployment", "U.S. GDP", "UK inflation". Lower-case "us" is a pronoun. */
 export const FOREIGN_SHORT = /(?:^|[^A-Za-z])(US|U\.S\.A?\.?|UK|U\.K\.|EU)(?![A-Za-z])/;
 /** Topics where a foreign place is still a Canadian statistic (trade partner, country of birth, travel). */
-export const FOREIGN_OK = /immigra|import|export|trade|born|birth|citizen|travel|visitor|touris|student|refugee|investment|origin|exchange rate|border|cross/i;
+export const FOREIGN_OK = /immigra|import|export|trade|born|birth|citizen|travel|visitor|touris|student|refugee|investment|origin|exchange rate|border|cross|\btrips?\b|\bvisits?\b/i;

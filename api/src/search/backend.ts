@@ -29,6 +29,13 @@ export interface TableDoc {
   unit_families: string[];
   place_levels: string[];
   series_count: number;
+  /** U2B enrichment (offline): LLM aliases joined by " | ", scope tier, card text for rerankers, "not for" notes. */
+  search_aliases?: string;
+  tier?: string;
+  card_text?: string;
+  not_for?: string[];
+  /** U2D: member labels of the measure-role dimensions (what the table counts or prices), for picker cards. */
+  measures?: string[];
 }
 
 export interface SearchBackend {

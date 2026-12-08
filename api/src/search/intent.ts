@@ -7,6 +7,8 @@ import type { TimePreset, Transform } from "../spec.ts";
 import { chatJson, hasOpenAi, MODELS, type LlmUsage } from "./openai.ts";
 import { FOREIGN, FOREIGN_OK, FOREIGN_SHORT, PROVINCES, type Gazetteer } from "./places.ts";
 import { fold, tokens, words, STOP } from "./text.ts";
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 
 export type GeoScope = "national" | "places" | "by_province" | "by_cma";
 
@@ -46,12 +48,44 @@ export const ACRONYM: Record<string, string> = {
   naics: "north american industry classification system", sme: "small and medium enterprises", fdi: "foreign direct investment",
 };
 
+/**
+ * U2D: the auto-acronym index (build/acronyms.py, mined from every catalog title and survey name; no hand list).
+ * Path: STATCAN_ACRONYMS, else acronyms.json next to STATCAN_ENRICH. The few hand-written ACRONYM entries above win.
+ */
+let autoAcr: Map<string, string> | undefined;
+export function autoAcronyms(): Map<string, string> {
+  if (autoAcr) return autoAcr;
+  autoAcr = new Map();
+  if (process.env.STATCAN_AUTO_ACRONYMS === "0") return autoAcr;
+  const p = process.env.STATCAN_ACRONYMS || (process.env.STATCAN_ENRICH ? join(dirname(process.env.STATCAN_ENRICH), "acronyms.json") : "");
+  try {
+    if (p && existsSync(p)) for (const [k, v] of Object.entries(JSON.parse(readFileSync(p, "utf8")) as Record<string, { expansion: string }>)) autoAcr.set(k, v.expansion);
+  } catch { /* no index: hand entries only */ }
+  return autoAcr;
+}
+/** Expansion of one query word (hand entry first, then the auto index). */
+export function acronym(w: string): string | undefined {
+  const k = w.toLowerCase().replace(/\./g, "");
+  return (Object.hasOwn(ACRONYM, k) ? ACRONYM[k] : undefined) ?? autoAcronyms().get(k);
+}
+/** All acronym expansions named in a query. */
+export function queryAcronyms(q: string): string[] {
+  const lq = fold(q);
+  const out = words(lq).map(acronym).filter((x): x is string => Boolean(x));
+  if (/\br&d\b/.test(lq)) out.push(ACRONYM["r&d"]);
+  return [...new Set(out)];
+}
+
+/** U2D: the query names a unit of time ("how much time", "hours", "how long"): "spend" then means time use, not dollars. */
+export const TIME_ASK = /\b(time|hours?|hrs|minutes?|mins?|days?|weeks?|duration|how long)\b/i;
+export const SPEND_WORD = /^(spend|spends|spending|spent)$/i;
+
 /** Query word -> phrase as published in member labels. */
 export const SYN: Record<string, string> = {
   youth: "15 to 24 years", young: "15 to 24 years", senior: "65 years and over", seniors: "65 years and over", elderly: "65 years and over",
   women: "women+ females", woman: "women+ females", female: "females women+", men: "men+ males", male: "males men+",
   kids: "children", children: "children", babies: "births", baby: "births", born: "births", die: "deaths", dying: "deaths", died: "deaths",
-  moving: "migrants migration", move: "migrants migration", jobs: "employment", job: "employment",
+  moving: "migrants migration", move: "migrants migration", jobs: "employment labour force", job: "employment labour force",
   inflation: "consumer price index all-items", unemployement: "unemployment", cost: "price", costs: "price",
   spending: "expenditures", spend: "expenditures", salary: "wages", salaries: "wages", pay: "wages earnings", make: "wages earnings",
   homes: "dwelling", houses: "dwelling", house: "dwelling",
@@ -132,11 +166,15 @@ const DECLINE = {
   vague: "Please name a topic, for example population, jobs, rent or prices.",
 };
 
+/** The query involves Canada: Canadians, a province or territory, or a Canadian origin or destination. */
+const CANADA_INVOLVED = new RegExp(`\\b(canad(a|ian|ians)|${PROVINCES.map((p) => fold(p)).join("|")}|ontarians?|quebecers?|albertans?|british columbians?)\\b`);
+
 export function declineRules(q: string, gaz?: Gazetteer): { status: Intent["status"]; reason: string } | undefined {
   const lq = fold(q).trim();
   const ws = words(q);
-  if (ws.join("").length < 2) return { status: "need_more", reason: DECLINE.vague };
-  if (ws.every((w) => VAGUE.has(w) || STOP.has(w) || w.length < 2)) return { status: "need_more", reason: DECLINE.vague };
+  const acr = queryAcronyms(q).length > 0; // U2D: the acronym lookup runs before any vague decline
+  if (!acr && ws.join("").length < 2) return { status: "need_more", reason: DECLINE.vague };
+  if (!acr && ws.every((w) => VAGUE.has(w) || STOP.has(w) || w.length < 2)) return { status: "need_more", reason: DECLINE.vague };
   if (/\b(forecasts?|predict(ion|ions|ed)?|projected for|will (be|go|rise|fall|increase|decrease)|going to (be|rise|fall)|next (year|month|quarter|decade)|in (20[3-9]\d))\b/.test(lq) &&
     !/\bprojections?\b/.test(lq)) return { status: "no_match", reason: DECLINE.forecast };
   if (/\bmy (neighbou?r|friend|boss|wife|husband|partner|mom|mother|dad|father|brother|sister|colleague|coworker|son|daughter|landlord)\b/.test(lq)) return { status: "no_match", reason: DECLINE.private };
@@ -144,7 +182,9 @@ export function declineRules(q: string, gaz?: Gazetteer): { status: Intent["stat
   if (name && !(gaz?.find(name[1]).length) && !/^(Nova Scotia|New Brunswick|Prince Edward|British Columbia|Northwest Territories|Statistics Canada|Consumer Price|Labour Force)/.test(name[1]))
     return { status: "no_match", reason: DECLINE.private };
   if (/\b(weather|temperature|rainfall|snowfall|precipitation|humidity|forecast high)\b/.test(lq)) return { status: "no_match", reason: DECLINE.weather };
-  if ((FOREIGN.test(lq) || FOREIGN_SHORT.test(q) || /^(the )?us\b|\b(in|for) the us\b/.test(lq)) && !FOREIGN_OK.test(lq) && !/\b(vs|versus|compared)\b.*\bcanada\b/.test(lq))
+  // Foreign-domestic statistics are declined; cross-border questions that involve Canada (Canadians, a province, trade,
+  // travel, a comparison with Canada) are allowed.
+  if ((FOREIGN.test(lq) || FOREIGN_SHORT.test(q) || /^(the )?us\b|\b(in|for) the us\b/.test(lq)) && !FOREIGN_OK.test(lq) && !CANADA_INVOLVED.test(lq))
     return { status: "no_match", reason: DECLINE.foreign };
   if (/^(why|what caused|what is causing|what's causing|how come)\b|\bwhy (is|are|did|do|does|has|have)\b/.test(lq)) return { status: "no_match", reason: DECLINE.causal };
   if (/^(how (do|can|should|would) i|how to|where (do|can) i|can i|should i)\b|\b(file|filing|submit) (my |your )?(taxes|tax return)\b|\b(apply|application) for\b|\b(log ?in|sign ?in|password|recipe)\b/.test(lq))
@@ -171,8 +211,22 @@ function requestedStatistic(lq: string): string | null {
   return null;
 }
 
+/**
+ * U2B parser: turn common question forms into the measure words StatCan uses (generic templates, not per query).
+ * "how much do nurses make" -> "nurses wages"; "what is the price of X" -> "price of X"; "how many X are there" -> "number of X".
+ */
+export function rewriteQuestion(q: string): string {
+  let s = ` ${q.trim().replace(/[?!.]+$/, "")} `;
+  s = s.replace(/\s(?:how much|what) (?:do|does|did|can) (?:an? |the )?(.+?) (?:make|earn|get paid|take home)( an? (?:hour|year|week|month)| per (?:hour|year|week|month))?\s/i, " $1 wages$2 ");
+  s = s.replace(/\s(?:what is|what's|whats|what are|tell me|show me|give me) (?:the |a )?/i, " ");
+  s = s.replace(/\show many (.+?) (?:are there|is there|were there|live|lived)\b/i, " number of $1 ");
+  s = s.replace(/\show many\s/i, " number of ");
+  return s.replace(/\s+/g, " ").trim() || q;
+}
+
 /** Deterministic intent (offline, or when the LLM call fails). */
-export function heuristicIntent(q: string, gaz: Gazetteer): Intent {
+export function heuristicIntent(q0: string, gaz: Gazetteer): Intent {
+  const q = process.env.STATCAN_U2B_PARSER === "0" ? q0 : rewriteQuestion(q0);
   const lq = fold(q).trim();
   const base: Intent = {
     status: "chart", reason: "", search_phrases: [], topic: "", places: [], geo_scope: "national", time: null, historical: false, index_base: null,
@@ -195,9 +249,10 @@ export function heuristicIntent(q: string, gaz: Gazetteer): Intent {
     // Words left dangling where a place was removed: "population of" -> "population", "average rent in" -> "average rent".
     .replace(/(?:\s+(?:in|of|for|at|to|from|the|and|across))+$/, "").replace(/^(?:(?:in|of|for|at|the)\s+)+/, "");
   const ws = words(lq);
-  const acr = ws.filter((w) => ACRONYM[w]).map((w) => ACRONYM[w]);
-  if (/\br&d\b/.test(lq)) acr.push(ACRONYM["r&d"]);
-  const syn = [...new Set(ws.filter((w) => SYN[w]).map((w) => SYN[w]))];
+  const acr = queryAcronyms(lq);
+  // U2D: "spend time / hours" is time use, not expenditure: no dollar synonym when a time unit is asked.
+  const timeAsk = TIME_ASK.test(lq);
+  const syn = [...new Set(ws.filter((w) => SYN[w] && !(timeAsk && SPEND_WORD.test(w))).map((w) => SYN[w]))];
   const phrase = [content, ...acr].join(" ").replace(/\s+/g, " ").trim() || lq;
   const ct = tokens(content).filter((t) => !TRANSFORM_WORDS.has(t) && !TIME_WORDS.has(t));
   const compare = sides.length === 2 ? sides.map((s) => s.trim()) : null;
@@ -241,7 +296,7 @@ const INTENT_SCHEMA = {
 export const INTENT_SYSTEM = `You read a search query for Statistics Canada data tables. Today is ${new Date().toISOString().slice(0, 10)}. Return JSON.
 status: "chart" when the query asks, even loosely, for a Canadian statistic (one topic word or an acronym counts).
 "no_match" for: causal why-questions; forecasts; data on a named person or one household; another country's own statistics
-(Canadian trade, travel or migration with a country is "chart"); weather; how-to or service questions. "need_more" when no topic is named.
+(anything involving Canada or Canadians with another country — trade, travel, cross-border trips, migration — is "chart"); weather; how-to or service questions. "need_more" when no topic is named.
 reason: for no_match or need_more, one plain sentence saying why and what to ask instead; for chart, "".
 search_phrases: 3 short phrases in official table wording (measure names, expanded acronyms, category words). Most literal first. No places, no years.
 topic: the core measure, without place or time.
@@ -279,8 +334,7 @@ export function readModelTime(t: string | null | undefined): TimeAsk | null {
 /** A known acronym in the query fixes the topic: the model sometimes expands it to the wrong measure. */
 export function acronymTopic(q: string, topic: string): string {
   const lq = fold(q);
-  const acr = [...new Set(words(lq).filter((w) => ACRONYM[w]).map((w) => ACRONYM[w]))];
-  if (/\br&d\b/.test(lq)) acr.push(ACRONYM["r&d"]);
+  const acr = queryAcronyms(lq);
   const tt = new Set(tokens(topic));
   const missing = acr.filter((a) => !tokens(a).every((t) => tt.has(t)));
   return missing.length ? missing.join("; ") : topic;
@@ -310,6 +364,8 @@ export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal)
   const dec = declineRules(q, gaz);
   if (status === "chart" && dec && dec.status === "no_match") { status = "no_match"; reason = dec.reason; }
   if (status === "need_more" && !dec && phrases.length && !words(q).every((w) => VAGUE.has(w) || STOP.has(w))) status = "chart";
+  // U2D: a known acronym (hand or auto index) is a topic. The model may not know it ("fipi") and say need_more.
+  if (status !== "chart" && (!dec || dec.status !== "no_match") && queryAcronyms(q).length) { status = "chart"; reason = ""; }
   if (status !== "chart" && !reason) reason = dec?.reason ?? (status === "need_more" ? DECLINE.vague : "No Statistics Canada table answers this question.");
   const transform = parseTransform(q) ?? "level";
   const lq = fold(q);
@@ -328,7 +384,9 @@ export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal)
       is_comparison: (r.compare_sides?.length ?? 0) >= 2 || h.is_comparison,
       compare: h.compare ?? (r.compare_sides?.length >= 2 ? r.compare_sides.slice(0, 4) : null),
       is_broad: Boolean(r.is_broad) && !places.length && !h.compare,
-      requested_statistic: r.requested_statistic ?? h.requested_statistic,
+      // U2D: with a time unit asked, a dollar statistic read from "spend" is dropped (time use, not expenditure).
+      requested_statistic: TIME_ASK.test(q) && /\b(dollars?|spend\w*|expenditures?|cost)\b/i.test(r.requested_statistic ?? "") ? h.requested_statistic
+        : r.requested_statistic ?? h.requested_statistic,
       member_hints: [...new Set([...(r.member_hints ?? []), ...h.member_hints])].slice(0, 8),
       caveat: null,
       source: "openai",
@@ -337,7 +395,7 @@ export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal)
 }
 
 export async function understand(q: string, gaz: Gazetteer, signal?: AbortSignal): Promise<{ intent: Intent; usage?: LlmUsage; error?: string }> {
-  if (!hasOpenAi()) return { intent: heuristicIntent(q, gaz) };
+  if (!hasOpenAi() || process.env.STATCAN_INTENT === "heuristic") return { intent: heuristicIntent(q, gaz) };
   try {
     return await llmIntent(q, gaz, signal);
   } catch (e) {

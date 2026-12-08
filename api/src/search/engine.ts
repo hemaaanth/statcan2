@@ -1,38 +1,54 @@
 /**
- * Search engine v2 (AKI-123): ID router -> intent (LLM) in parallel with rule retrieval on the raw query -> retrieval on
- * the model's phrases -> one RRF-merged, reranked slate -> one grounded picker call -> member selection with an ask guard
- * (a table that lacks the asked place, product or category is rejected, never shown on its default) -> validated view ->
- * alternatives (parallel, time-boxed).
+ * Search engine v2, U2E "H12-1call" (AKI-123): ID router -> deterministic reading (rules: places, time, transform,
+ * acronyms) -> rule retrieval (BM25 + local bge-small + member coordinates; an LLM query rewrite only when the top K looks
+ * weak) -> ONE pick_and_bind call over the top 12 cards with their coordinates -> binding (a members call only when a
+ * required member was not carried) -> validated, verified view -> verified alternatives built in parallel.
+ * No chart means need_more with 3-5 verified alternatives, except for out-of-scope queries (declined with a reason).
  * Returns the public PlanResult shape. Works against any SearchBackend (DuckDB in production, cached JSON in evaluation).
  */
 import type { CubeInfo, PlanResult, PlanStep, ViewResult, ViewSpec } from "../spec.ts";
-import type { SearchBackend } from "./backend.ts";
+import type { SearchBackend, TableDoc } from "./backend.ts";
 import { getCatalog, getEmbedder } from "./catalog.ts";
-import { censusTopic, mergeRanked, QueryVectors, retrieve, SHOW_N, strongMatch, type ExtraSemantic, type Ranked, type RetrievalInput } from "./hybrid.ts";
+import { censusTopic, mergeRanked, QueryVectors, retrieve, type ExtraSemantic, type Ranked, type RetrievalInput } from "./hybrid.ts";
 import { parseId, routeId } from "./idroute.ts";
-import { heuristicIntent, understand, type Intent } from "./intent.ts";
-import { buildSpec, checkAsk, describeSelection, freshSiblings, hardIssue, headlineSelection, heuristicSelect, relaxSelection, repairAsk, selectionFromSpec, selectMembers,
-  specFromCoordinate, type MemberContext, type Selection } from "./members.ts";
-import { totalUsage, type LlmUsage } from "./openai.ts";
-import { pickTable } from "./picker.ts";
+import { heuristicIntent, llmIntent, readModelTime, type Intent } from "./intent.ts";
+import { bindSelection, buildSpec, checkAsk, describeSelection, freshSiblings, hardIssue, headlineSelection, heuristicSelect, needsModelWhy, relaxSelection, repairAsk,
+  secondCallWhy, selectionFromSpec, selectMembers, specFromCoordinate, type MemberContext, type Selection } from "./members.ts";
+import { hasOpenAi, totalUsage, type LlmUsage } from "./openai.ts";
+import { pickAndBind, promote, TIER_TEXT, type Bind } from "./picker.ts";
 import { tokens } from "./text.ts";
+import type { Coord } from "./memindex.ts";
+import type { Gazetteer } from "./places.ts";
+import { hardOf, verifyView } from "./verify.ts";
 import { floorFor, judge, pruneEmpty, runChecked, specKey, type Freshness, type Verdict, type ViewSummary } from "./validate.ts";
 
 export const MAX_TRIES = () => Number(process.env.STATCAN_MAX_TABLE_TRIES) || 3;
-/** Candidates examined by the ask guard (a rejected candidate costs at most one member call, no view). */
+/** Candidates examined by the ask guard (a rejected candidate costs no view). */
 const GUARD_N = () => Number(process.env.STATCAN_GUARD_CANDIDATES) || 6;
 export const MAX_ALTERNATIVES = 5;
+/** need_more answers carry at least this many verified alternatives when they exist. */
+export const MIN_ALTERNATIVES = 3;
+/** Cards the one pick_and_bind call sees. */
+export const BIND_K = () => Number(process.env.STATCAN_BIND_K) || 12;
 /** Alternatives run in parallel with the main answer; after this many ms from the pick, they are dropped. */
 const ALT_BUDGET_MS = () => Number(process.env.STATCAN_ALT_BUDGET_MS) || 1500;
+/** U2C: time to find a passing candidate after the first verifier failure. */
+const VERIFY_BUDGET_MS = () => Number(process.env.STATCAN_VERIFY_BUDGET_MS) || 2000;
+/** U2C: extra current tables tried when only an old view was found. */
+const FRESH_EXTRA = 2;
 const ALT_CANDIDATES = 8;
+/** U2E: below this best coverage in the top K, the reading is weak and one LLM query rewrite runs (STATCAN_WEAK_REWRITE=0 turns it off). */
+const WEAK_COV = () => Number(process.env.STATCAN_WEAK_COV ?? 0.5);
 
-/** Debug trace: full ranked lists, the picker slate, guard decisions and call start/end offsets (ms from query start). */
+/** Debug trace: full ranked lists, the bind slate, guard decisions and call start/end offsets (ms from query start). */
 export interface EngineTrace {
   rule: TraceRank[]; intent: TraceRank[]; merged: TraceRank[];
   slate: string[]; reserve: string[];
-  pick?: { primary: string | null; secondary: string | null; alternatives: { pid: string; angle: string }[]; none: boolean; reason?: string; source: string; reserve?: string };
+  pick?: { primary: string | null; alternatives: { pid: string; angle: string }[]; none: boolean; reason?: string; source: string; note?: string;
+    action?: string; members?: Record<string, number[]>; geo?: string | null; transform?: string | null; since?: string | null };
   candidates: { pid: string; stage: string; issues: string[]; verdict?: Verdict }[];
   spans: { label: string; start: number; end: number }[];
+  weak?: { cov: number; rewrite: boolean };
 }
 type TraceRank = { pid: string; score: number; cov?: number; geo?: number; fresh?: number };
 
@@ -52,7 +68,57 @@ export interface EngineOptions {
   extra?: ExtraSemantic;
 }
 
-interface Attempt { pid: string; spec: ViewSpec; view?: ViewResult; summary: ViewSummary; verdict: Verdict; label: string }
+interface Attempt { pid: string; spec: ViewSpec; view?: ViewResult; summary: ViewSummary; verdict: Verdict; label: string;
+  /** Passed the verifier (no hard issue) / passed the ask guard with no soft issue. */
+  verified?: boolean; clean?: boolean; scope?: string }
+/** U2D: at most this many more views after the first hard verifier failure. */
+const VERIFY_RETRIES = () => Number(process.env.STATCAN_VERIFY_RETRIES ?? 1);
+/** U2D: the least extra wait for verified alternatives when the main answer failed. */
+const ALT_MIN_WAIT_MS = () => Number(process.env.STATCAN_ALT_MIN_WAIT_MS ?? 600);
+
+/** U2D: an alternative's label says what the chart actually shows: table title, then its series (or its fixed members). */
+export function altLabel(title: string, view: ViewResult | undefined, scope = ""): string {
+  const ser = (view?.series ?? []).filter((s) => !s.hidden);
+  let what = "";
+  if (ser.length > 1) what = ser.slice(0, 3).map((s) => s.name).join(", ") + (ser.length > 3 ? ` +${ser.length - 3}` : "");
+  else if (ser.length === 1) what = ser[0].coordinate.map((c) => c.label).filter((l, i, a) => l && a.indexOf(l) === i).join(" · ");
+  const t = title.replace(/\s+/g, " ").trim();
+  const tag = scope ? ` (${scope})` : "";
+  const out = what ? `${t} — ${what}` : t;
+  return out.length + tag.length > 120 ? `${out.slice(0, 117 - tag.length)}...${tag}` : `${out}${tag}`;
+}
+
+/** U2E: the scope an alternative label must say (discontinued, census snapshot, a narrow program or sector table). */
+export function scopeOf(d: TableDoc | undefined): string {
+  if (!d) return "";
+  if (d.archived !== "2") return "discontinued";
+  if (d.family === "census_2021") return "2021 Census";
+  return d.tier && !d.tier.startsWith("headline") ? TIER_TEXT[d.tier] ?? "" : "";
+}
+
+/**
+ * U2E: lay the pick_and_bind gap fills over the rule reading. A place, time or transform the rules read always wins;
+ * the model only fills what the rules left empty (a place through the gazetteer, "provinces" / "cities" as a breakdown).
+ */
+export function mergeBind(h: Intent, b: Pick2, gaz: Gazetteer): Intent {
+  const out: Intent = { ...h };
+  if (b.geo && !h.places.length && h.geo_scope === "national") {
+    if (/\bprovinc/i.test(b.geo)) out.geo_scope = "by_province";
+    else if (/\b(cit(y|ies)|metro\w*|cmas?)\b/i.test(b.geo) && !gaz.find(b.geo).length) out.geo_scope = "by_cma";
+    else {
+      const ps = gaz.find(b.geo).map((x) => x.label).filter((l) => l.toLowerCase() !== "canada");
+      if (ps.length) { out.places = [...new Set(ps)]; out.geo_scope = "places"; out.is_comparison = h.is_comparison || ps.length >= 2; }
+    }
+  }
+  if (b.since && !h.time && !h.index_base) {
+    const t = readModelTime(`${b.since}..`);
+    if (t) { out.time = t; out.historical = false; }
+  }
+  if (b.transform && b.transform !== "level" && h.transform === "level" && !h.index_base && process.env.STATCAN_BIND_TRANSFORM !== "0")
+    out.transform = b.transform;
+  return out;
+}
+type Pick2 = Pick<Bind, "geo" | "since" | "transform">;
 
 const r3 = (x: number | undefined) => (x === undefined ? undefined : Math.round(x * 1000) / 1000);
 const traceRank = (l: Ranked[]): TraceRank[] => l.map((r) => ({ pid: r.pid, score: r3(r.score)!, cov: r3(r.cov), geo: r3(r.geo), fresh: r3(r.fresh) }));
@@ -116,20 +182,20 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
     }
   }
 
-  // ---- Step 1: intent (model) and rule retrieval on the raw query, in parallel.
+  // ---- Step 1: deterministic reading (places, time, transform, acronyms, decline rules). No model call.
   const h = heuristicIntent(q, cat.gazetteer);
+  step("intent", JSON.stringify({ status: h.status, phrases: h.search_phrases, places: h.places, geo: h.geo_scope, time: h.time,
+    transform: h.transform, index_base: h.index_base ?? null, broad: h.is_broad, stat: h.requested_statistic, compare: h.compare, hints: h.member_hints }), "rule");
+  // Out of scope (forecast, private person, weather, foreign, "why", how-to) or no topic at all: declined with the reason.
+  if (h.status !== "chart" || !h.search_phrases.length)
+    return done(h.status === "chart" ? "need_more" : h.status, undefined, [], h.reason || "Name a topic, for example “unemployment rate in Ontario”.");
+
+  // ---- Step 2: rule retrieval (BM25 + local vectors + member coordinates feed the rerank).
   const qv = new QueryVectors(embedder);
-  if (h.status === "no_match" || (h.status === "need_more" && h.reason)) {
-    step("intent", `${h.status}: ${h.reason}`, "rule");
-    return done(h.status, undefined, [], h.reason);
-  }
   qv.prefetch(h.search_phrases);
-  const tIntent = performance.now();
-  const uP = understand(q, cat.gazetteer, signal);
   const censusOk = censusTopic(q);
-  const inputOf = (it: Intent): RetrievalInput => ({ phrases: it.search_phrases, places: it.places, byProvince: it.geo_scope === "by_province",
-    core: [...new Set([...tokens(it.topic), ...tokens(h.topic)])], censusOk });
-  // The semantic fallback (OpenAI parquet embeddings) is used whenever there is no local embedder.
+  const inputOf = (it: Intent): RetrievalInput => ({ phrases: it.search_phrases, places: h.places, byProvince: h.geo_scope === "by_province",
+    core: [...new Set([...tokens(it.topic), ...tokens(h.topic)])], censusOk, q });
   const search = async (name: string, it: Intent) => {
     const tr = performance.now();
     const ret = await retrieve(cat, inputOf(it), qv, opts.extra);
@@ -138,37 +204,50 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
     for (const [k, v] of Object.entries(ret.ms)) timings[`retrieve.${name}.${k}`] = Math.round(v);
     return ret;
   };
-  const ruleP = h.status === "chart" && h.search_phrases.length ? search("rule", h) : Promise.resolve(undefined);
-  ruleP.catch(() => undefined);
+  const K = BIND_K();
+  const tRet = performance.now();
+  const ruleRet = await search("rule", h);
+  let merged = mergeRanked(cat, [ruleRet.pool], inputOf(h));
+  lap("retrieve", tRet);
+  trace.rule = traceRank(ruleRet.ranked);
 
-  const u = await uP;
-  lap("intent", tIntent);
-  call(u.usage);
-  if (u.error) step("intent_error", u.error.slice(0, 200), "rule");
-  const intent: Intent = u.intent;
-  planner = intent.source === "openai" ? "openai" : "heuristic";
-  step("intent", JSON.stringify({ status: intent.status, phrases: intent.search_phrases, places: intent.places, geo: intent.geo_scope,
-    time: intent.time, transform: intent.transform, index_base: intent.index_base ?? null, broad: intent.is_broad,
-    stat: intent.requested_statistic, compare: intent.compare, hints: intent.member_hints }), intent.source === "openai" ? "openai" : "rule");
-  if (intent.status !== "chart") return done(intent.status, undefined, [], intent.reason);
-
-  // ---- Step 2: retrieval on the model's phrases, merged with the rule list into one slate.
-  const ruleRet = await ruleP;
-  const sameReading = intent.source !== "openai" && ruleRet;
-  const intentRet = sameReading ? ruleRet : await search("intent", intent);
-  const tm = performance.now();
-  const input0 = inputOf(intent);
-  const merged = mergeRanked(cat, [ruleRet?.pool ?? [], intentRet.pool], input0);
-  lap("merge", tm);
-  trace.rule = traceRank(ruleRet?.ranked ?? []);
-  trace.intent = traceRank(intentRet.ranked);
+  // Weak reading: no top-K card covers half the query. One model rewrite of the query, used for retrieval only.
+  const cov = Math.max(0, ...merged.slice(0, K).map((r) => r.cov ?? 0));
+  const weak = cov < WEAK_COV();
+  trace.weak = { cov: r3(cov)!, rewrite: false };
+  if (weak && process.env.STATCAN_WEAK_REWRITE !== "0" && hasOpenAi()) {
+    const tw = performance.now();
+    try {
+      const u = await llmIntent(q, cat.gazetteer, signal);
+      call(u.usage);
+      if (u.intent.status === "chart" && u.intent.search_phrases.length) {
+        const rw = await search("rewrite", u.intent);
+        trace.intent = traceRank(rw.ranked);
+        merged = mergeRanked(cat, [ruleRet.pool, rw.pool], inputOf(u.intent));
+        trace.weak.rewrite = true;
+        step("rewrite", `weak top ${K} (best coverage ${cov.toFixed(2)}); model phrases ${JSON.stringify(u.intent.search_phrases)}`, "openai");
+      }
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      call((e as { usage?: LlmUsage }).usage);
+      step("rewrite_error", (e as Error).message.slice(0, 200), "rule");
+    }
+    lap("rewrite", tw);
+  }
   trace.merged = traceRank(merged);
-  const shown = merged.slice(0, SHOW_N).map((r) => r.pid);
-  const reserve = merged.slice(SHOW_N, 2 * SHOW_N);
-  trace.reserve = reserve.map((r) => r.pid);
-  const newFromIntent = intentRet.ranked.slice(0, SHOW_N).filter((r) => !(ruleRet?.ranked ?? []).slice(0, SHOW_N).some((x) => x.pid === r.pid)).length;
-  step("retrieval", `${intentRet.semantic} semantic; rule ${ruleRet?.ranked.length ?? 0} + model ${intentRet.ranked.length} (${newFromIntent} new in top ${SHOW_N}); top ${shown.slice(0, 5).join(", ")}`, "search");
-  if (!shown.length) return done("no_match", undefined, [], "No Statistics Canada table matches this search.");
+  if (!merged.length) return done("no_match", undefined, [], "No Statistics Canada table matches this search.");
+
+  // ---- Step 3: matched member coordinates for the top 30 (member index, local), then the top-K slate.
+  const tc = performance.now();
+  const order = merged.map((r) => r.pid).filter((pid) => cat.byPid.has(pid));
+  const coords = cat.members ? cat.members.coordsFor(coordPhrases(h, h.topic), order.slice(0, 30)) : new Map<string, Coord[]>();
+  const { slate, promoted } = promote(q, h, order, K, cat.byPid, coords);
+  lap("coords", tc);
+  if (promoted) step("promote", `${promoted} moved into the top ${K} (covers more of the query)`, "rule");
+  const reserve = order.filter((pid) => !slate.includes(pid)).slice(0, K);
+  trace.slate = slate.map((pid, i) => `c${i}: ${pid}`);
+  trace.reserve = reserve;
+  step("retrieval", `${ruleRet.semantic} semantic; top ${slate.slice(0, 5).join(", ")}`, "search");
 
   const cubes = new Map<string, Promise<CubeInfo | undefined>>();
   const cubeOf = (pid: string) => {
@@ -176,54 +255,58 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
     if (!c) { c = backend.cube(pid).catch(() => undefined); cubes.set(pid, c); }
     return c;
   };
-  for (const pid of shown.slice(0, 2)) void cubeOf(pid);
+  for (const pid of slate.slice(0, 2)) void cubeOf(pid);
 
-  // ---- Step 3: one picker call over the merged slate.
+  // ---- Step 4: ONE pick_and_bind call: action, table, member picks, gap fills, alternative tables.
   const tp = performance.now();
-  const p = await pickTable(q, intent, shown, cat.byPid, signal);
-  lap("pick", tp);
-  call(p.usage);
-  trace.slate = p.slate ?? shown.map((pid, i) => `c${i}: ${pid}`);
-  let pick = p.pick;
-  step("table", `${pick.primary ?? "none"}${pick.secondary ? ` + ${pick.secondary}` : ""}${pick.reason ? ` — ${pick.reason}` : ""}`,
-    pick.source === "openai" ? "openai" : "search");
-  if (pick.dropped.length) step("picker_dropped", `ignored ids not shown: ${pick.dropped.join(", ")}`, "rule");
-  if (p.error) step("picker_error", p.error.slice(0, 200), "rule");
-  let fromReserve: string | undefined;
-  if (pick.none) {
-    // Before declining: a strong match just below the slate (ranks 16-30) means the slate missed it, not that no table exists.
-    const strong = reserve.find((r) => strongMatch(cat, r, input0.core));
-    if (!strong) {
-      trace.pick = { ...pick, source: pick.source };
-      return done("no_match", undefined, [], pick.reason || "No Statistics Canada table publishes this measure.");
-    }
-    fromReserve = strong.pid;
-    step("table_reserve", `picker found none in the top ${SHOW_N}; strong match at rank ${merged.indexOf(strong) + 1}: ${strong.pid}`, "rule");
-    pick = { ...pick, primary: strong.pid, none: false, order: [strong.pid] };
+  const pb = await pickAndBind(q, h, slate, cat.byPid, coords, signal);
+  lap("pick_and_bind", tp);
+  call(pb.failed);
+  call(pb.usage);
+  if (pb.error) step("bind_error", pb.error.slice(0, 200), "rule");
+  const b = pb.bind;
+  const modelBound = Boolean(pb.usage) && !pb.error && b.pick.source === "openai";
+  if (modelBound) planner = "openai";
+  const intent = mergeBind(h, b, cat.gazetteer);
+  let pick = b.pick;
+  step("table", `${b.action}: ${pick.primary ?? "none"}${pick.reason ? ` — ${pick.reason}` : ""}`, modelBound ? "openai" : "search");
+  if (pick.dropped.length) step("bind_dropped", `ignored ids not shown: ${pick.dropped.join(", ")}`, "rule");
+  if (intent !== h && (intent.places !== h.places || intent.time !== h.time || intent.transform !== h.transform || intent.geo_scope !== h.geo_scope))
+    step("bind_fill", JSON.stringify({ places: intent.places, geo: intent.geo_scope, time: intent.time, transform: intent.transform }), "openai");
+  let action = b.action;
+  if (action === "clarify" && intent.is_broad && !intent.compare?.length) {
+    // A broad topic always has a headline table: the slate order stands.
+    step("table_broad", `clarify on a broad topic; using the top-ranked candidate ${slate[0]}`, "rule");
+    action = "chart";
+    pick = { ...pick, primary: slate[0], none: false, order: [...slate] };
   }
-  trace.pick = { primary: pick.primary, secondary: pick.secondary, alternatives: pick.alternatives, none: pick.none, reason: pick.reason,
-    source: pick.source, ...(fromReserve ? { reserve: fromReserve } : {}) };
+  const memberPicks = Object.fromEntries([...b.members].map(([d, ms]) => [String(d), ms]));
+  trace.pick = { primary: pick.primary, alternatives: pick.alternatives, none: pick.none, reason: pick.reason, source: pick.source, note: pick.note,
+    action, members: memberPicks, geo: b.geo, transform: b.transform, since: b.since };
   for (const pid of pick.order.slice(0, 3)) void cubeOf(pid);
-  const ctx: MemberContext = { q, intent, hints: [intent.topic, h.topic, ...intent.member_hints] };
+  const ctx: MemberContext = { q, intent, hints: [intent.topic, h.topic, ...intent.member_hints], coords };
   const historical = intent.historical;
   const fresh = (cube: CubeInfo): Freshness => floorFor({ census: cube.family === "census_2021", historical, to: intent.time?.to });
 
-  // ---- Alternatives: deterministic members, no LLM, in parallel with the main answer, same ask guard.
+  // ---- Alternatives: deterministic members (no LLM), started now, in parallel with the main answer; same ask guard and verifier.
+  const verifyOn = process.env.STATCAN_VERIFY !== "0";
   const tAlt = performance.now();
   const angle = new Map(pick.alternatives.map((a) => [a.pid, a.angle]));
-  const altPids = [...new Set([...pick.alternatives.map((a) => a.pid), ...shown.slice(0, ALT_CANDIDATES)])]
-    .filter((x) => x !== pick.primary).slice(0, ALT_CANDIDATES);
-  const altJobs = altPids.map((pid) => (async (): Promise<Attempt | undefined> => {
+  const altJob = (pid: string) => (async (): Promise<Attempt | undefined> => {
     const cube = await cubeOf(pid);
     if (!cube) return undefined;
     const sel = heuristicSelect(cube, ctx);
-    if (checkAsk(cube, sel, ctx).some(hardIssue)) return undefined; // off-geography or missing the asked product
+    const iss = checkAsk(cube, sel, ctx);
+    if (iss.some(hardIssue)) return undefined; // off-geography or missing the asked product
     const spec = buildSpec(cube, sel, intent);
     const r = await runChecked(backend, spec, signal);
-    return { pid, spec, view: r.view, summary: r.summary, verdict: judge(r.summary, fresh(cube)), label: cube.title };
-  })().catch(() => undefined));
-
-  // ---- Step 4: members + ask guard + validation, over the picker's order.
+    const verified = !verifyOn || !r.view || !hardOf(verifyView(r.view, cube, intent, q, fresh(cube))).length;
+    return { pid, spec, view: r.view, summary: r.summary, verdict: judge(r.summary, fresh(cube)), label: cube.title, verified, clean: !iss.length,
+      scope: scopeOf(cat.byPid.get(pid)) };
+  })().catch(() => undefined);
+  const altPids = [...new Set([...pick.alternatives.map((a) => a.pid), ...slate])].filter((x) => x !== pick.primary).slice(0, ALT_CANDIDATES);
+  const alts: { pid: string; job: Promise<Attempt | undefined> }[] = altPids.map((pid) => ({ pid, job: altJob(pid) }));
+  // ---- Step 5: binding + ask guard + validation, over the pick order.
   const attempt = async (pid: string, cube: CubeInfo, spec: ViewSpec, label: string): Promise<Attempt> => {
     const tv = performance.now();
     const r = await runChecked(backend, spec, signal);
@@ -306,13 +389,30 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
     return undefined;
   };
 
-  type Members = Awaited<ReturnType<typeof selectMembers>>;
+
+  type Members = { selection: Selection; dropped: string[]; usage?: LlmUsage; error?: string; why?: string | null };
+  /**
+   * The chosen table takes the pick_and_bind member picks; any other table starts from the deterministic selection.
+   * A members call runs only when a required member was not among the carried coordinates (secondCallWhy).
+   */
   const membersOf = async (pid: string, cube: CubeInfo): Promise<Members> => {
     const tmem = performance.now();
-    const m = await selectMembers(cube, ctx, signal);
-    lap("members", tmem);
-    span(`members.${pid}`, tmem);
-    call(m.usage);
+    const bound = modelBound && pid === b.pick.primary;
+    let base: Selection;
+    let dropped: string[] = [];
+    if (bound) ({ selection: base, dropped } = bindSelection(cube, ctx, b.members));
+    else base = heuristicSelect(cube, ctx);
+    // The model saw this table's coordinates: a dimension it left alone is its decision, not a gap.
+    const boundDims = new Set(bound ? (coords.get(pid) ?? []).map((c) => c.dimId) : []);
+    const why = process.env.STATCAN_SECOND_ON_HEADLINE === "1" && !bound ? needsModelWhy(cube, base, ctx) : secondCallWhy(cube, base, ctx, boundDims);
+    let m: Members = { selection: base, dropped, why };
+    if (why) {
+      const r = await selectMembers(cube, ctx, signal, { base, why });
+      m = { ...r, dropped: [...dropped, ...r.dropped] };
+      call(r.usage);
+      lap("members", tmem);
+      span(`members.${pid}`, tmem);
+    }
     if (m.why) step("members_why", `${pid}: ${m.why}`, "rule");
     if (m.dropped.length) step("members_dropped", `${pid}: ${m.dropped.join("; ")}`, "rule");
     if (m.error) step("members_error", m.error.slice(0, 200), "rule");
@@ -327,105 +427,165 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
   const soft: { pid: string; cube: CubeInfo; sel: Selection; spec: ViewSpec; issues: string[] }[] = [];
   const tried: string[] = [];
   let views = 0;
-  for (const pid of pick.order.slice(0, GUARD_N())) {
-    if (views >= MAX_TRIES()) break;
-    const cube = await cubeOf(pid);
-    if (!cube) continue;
-    tried.push(pid);
-    // Geography is fixed by the reading: a table without the named places is rejected before any member call.
-    const pre = checkAsk(cube, heuristicSelect(cube, ctx), ctx).filter((x) => /^(place not in|no (province|city) breakdown)/.test(x));
-    if (pre.length) { guard(pid, "geography", pre); continue; }
-    const m = await membersOf(pid, cube);
-    let sel = m.selection;
-    let issues = checkAsk(cube, sel, ctx);
-    if (issues.length && !issues.some(hardIssue)) {
-      const fixed = repairAsk(cube, sel, ctx);
-      if (fixed) {
-        const iss = checkAsk(cube, fixed, ctx);
-        if (iss.length < issues.length) { sel = fixed; issues = iss; step("members_repair", `${pid}: ${describeSelection(cube, sel)}`, "rule"); }
+  /** U2C verifier: a current view that fails a hard check is held back; the loop goes on within a short budget. */
+  let vfail: Attempt | undefined;
+  /** U2D: views run when the first hard verifier failure happened (then at most VERIFY_RETRIES more). */
+  let vfailAt = -1;
+  let deadline = Infinity;
+  const passes = (pid: string, cube: CubeInfo, a: Attempt, stage: string): boolean => {
+    if (!verifyOn || !a.view || (a.verdict !== "good" && a.verdict !== "stale_ok")) return true;
+    const tv = performance.now();
+    const vi = verifyView(a.view, cube, intent, q, fresh(cube));
+    lap("verify", tv);
+    if (!vi.length) return true;
+    step("verify", `${pid}: ${vi.map((x) => `${x.hard ? "fail" : "warn"} ${x.check}: ${x.text}`).join("; ")}`, "rule");
+    trace.candidates.push({ pid, stage: `verify ${stage}`, issues: vi.map((x) => `${x.hard ? "hard" : "soft"} ${x.check}: ${x.text}`) });
+    if (!hardOf(vi).length) return true;
+    if (!vfail) vfailAt = views;
+    vfail ??= a;
+    if (deadline === Infinity) deadline = performance.now() + VERIFY_BUDGET_MS();
+    return false;
+  };
+  /** Freshness: when only an old view was found, current active tables in the merged top 15 that were not tried. */
+  const freshExtra = (): string[] => {
+    const floor = floorFor({ census: false, historical, to: intent.time?.to }).floor;
+    return order.slice(0, 15).filter((pid) => {
+      const d = cat.byPid.get(pid);
+      return d && !tried.includes(pid) && d.archived === "2" && (d.period_max ?? "") >= floor;
+    }).slice(0, FRESH_EXTRA);
+  };
+  if (action === "chart") {
+    const queue = pick.order.slice(0, GUARD_N());
+    let maxViews = MAX_TRIES();
+    let extended = false;
+    for (let i = 0; ; i++) {
+      if (i >= queue.length || views >= maxViews) {
+        if (best || extended || !verifyOn || (!fallback && !vfail)) break;
+        extended = true;
+        const extra = freshExtra();
+        if (!extra.length) break;
+        step("freshness", `no current view that fits; trying current tables ${extra.join(", ")}`, "rule");
+        queue.splice(i, queue.length - i, ...extra);
+        maxViews = views + extra.length;
       }
+      if (performance.now() > deadline) { step("verify", "retry budget spent", "rule"); break; }
+      if (vfail && views - vfailAt >= VERIFY_RETRIES()) { step("verify", `retry cap reached (${VERIFY_RETRIES()})`, "rule"); break; }
+      const pid = queue[i];
+      const cube = await cubeOf(pid);
+      if (!cube) continue;
+      tried.push(pid);
+      // Geography is fixed by the reading: a table without the named places is rejected before any member work.
+      const pre = checkAsk(cube, heuristicSelect(cube, ctx), ctx).filter((x) => /^(place not in|no (province|city) breakdown)/.test(x));
+      if (pre.length) { guard(pid, "geography", pre); continue; }
+      const m = await membersOf(pid, cube);
+      let sel = m.selection;
+      let issues = checkAsk(cube, sel, ctx);
+      if (issues.length && !issues.some(hardIssue)) {
+        const fixed = repairAsk(cube, sel, ctx);
+        if (fixed) {
+          const iss = checkAsk(cube, fixed, ctx);
+          if (iss.length < issues.length) { sel = fixed; issues = iss; step("members_repair", `${pid}: ${describeSelection(cube, sel)}`, "rule"); }
+        }
+      }
+      const spec = buildSpec(cube, sel, intent);
+      if (issues.some(hardIssue)) { guard(pid, "members", issues); continue; }
+      if (issues.length) { guard(pid, "members (soft)", issues); soft.push({ pid, cube, sel, spec, issues }); continue; }
+      guard(pid, "members", []);
+      views++;
+      const a = await validate(pid, cube, sel, spec, []);
+      trace.candidates.push({ pid, stage: "view", issues: [], verdict: a.verdict });
+      if (!passes(pid, cube, a, "view")) continue;
+      if (a.verdict === "good") { best = a; break; }
+      if (a.verdict === "stale_ok" && !fallback) fallback = a;
     }
-    let spec = buildSpec(cube, sel, intent);
-    // Comparison whose second side lives in another table: two layers (one table is preferred when it has both sides).
-    if (pid === pick.primary && pick.secondary && issues.some((x) => x.startsWith("compared side"))) {
-      const two = await secondLayer(cube, sel, pick.secondary);
-      if (two) { spec = two.spec; issues = two.issues; step("secondary", `${pid} + ${pick.secondary}: two layers`, "rule"); }
-    }
-    if (issues.some(hardIssue)) { guard(pid, "members", issues); continue; }
-    if (issues.length) { guard(pid, "members (soft)", issues); soft.push({ pid, cube, sel, spec, issues }); continue; }
-    guard(pid, "members", []);
-    views++;
-    const a = await validate(pid, cube, sel, spec, []);
-    trace.candidates.push({ pid, stage: "view", issues: [], verdict: a.verdict });
-    if (a.verdict === "good") { best = a; break; }
-    if (a.verdict === "stale_ok" && !fallback) fallback = a;
-  }
-  // No candidate shows everything asked: the best soft candidate, with the gap said in the steps.
-  if (!best && !fallback) {
-    for (const c of soft.slice(0, 2)) {
-      const a = await validate(c.pid, c.cube, c.sel, c.spec, c.issues);
-      trace.candidates.push({ pid: c.pid, stage: "view (soft)", issues: c.issues, verdict: a.verdict });
-      if (a.verdict === "good" || a.verdict === "stale_ok") {
-        step("ask_gap", `${c.pid} shown without: ${c.issues.join("; ")}`, "rule");
-        if (a.verdict === "good") { best = a; break; }
-        fallback ??= a;
+    // No candidate shows everything asked: the best soft candidate, with the gap said in the steps.
+    if (!best && !fallback) {
+      for (const c of soft.slice(0, 2)) {
+        if (vfail && views - vfailAt >= VERIFY_RETRIES()) break;
+        views++;
+        const a = await validate(c.pid, c.cube, c.sel, c.spec, c.issues);
+        trace.candidates.push({ pid: c.pid, stage: "view (soft)", issues: c.issues, verdict: a.verdict });
+        if (!passes(c.pid, c.cube, a, "soft")) continue;
+        if (a.verdict === "good" || a.verdict === "stale_ok") {
+          step("ask_gap", `${c.pid} shown without: ${c.issues.join("; ")}`, "rule");
+          if (a.verdict === "good") { best = a; break; }
+          fallback ??= a;
+        }
       }
     }
   }
   const chosen = best ?? fallback;
+
+  /** Verified, distinct alternatives that finished within the budget, labelled from what they render and their scope. */
+  const seen = new Set<string>(chosen ? [specKey(chosen.spec), visibleKey(chosen.view)] : []);
+  const usedPids = new Set<string>(chosen ? chosen.spec.layers.map((l) => l.pid) : []);
+  const kept: Attempt[] = [];
+  let unverified = 0;
+  let finished = 0;
+  const collect = async (jobs: typeof alts, budget: number) => {
+    const settled: (Attempt | undefined)[] = new Array(jobs.length);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      Promise.all(jobs.map((j, i) => j.job.then((x) => { settled[i] = x; }))),
+      new Promise((r) => { timer = setTimeout(r, budget); }),
+    ]);
+    clearTimeout(timer);
+    for (const a of settled) {
+      if (a) finished++;
+      if (!a || kept.length >= MAX_ALTERNATIVES) continue;
+      if (a.verdict !== "good" && !(a.verdict === "stale_ok" && chosen?.verdict !== "good")) continue;
+      if (!a.verified) { unverified++; continue; }
+      const vk = visibleKey(a.view);
+      if (usedPids.has(a.pid) || seen.has(specKey(a.spec)) || seen.has(vk)) continue;
+      usedPids.add(a.pid);
+      seen.add(specKey(a.spec));
+      seen.add(vk);
+      kept.push(a);
+    }
+  };
+  const gather = async (minWait: number, widen: boolean) => {
+    const tWait = performance.now();
+    await collect(alts, Math.max(minWait, ALT_BUDGET_MS() - (tWait - tAlt)));
+    // need_more: fewer than MIN_ALTERNATIVES verified views; widen to the next ranked tables once, under a short budget.
+    if (widen && kept.length < MIN_ALTERNATIVES) {
+      const more = order.filter((pid) => !altPids.includes(pid) && !usedPids.has(pid) && pid !== pick.primary).slice(0, 6);
+      if (more.length) await collect(more.map((pid) => ({ pid, job: altJob(pid) })), Number(process.env.STATCAN_ALT_WIDEN_MS) || 800);
+    }
+    lap("alternatives", tWait); // extra wait after the main answer
+    span("alternatives", tAlt);
+    step("alternatives", `${kept.length} verified kept (${finished} finished in time, ${unverified} failed the verifier)`, "rule");
+  };
+  const asAlts = (xs: Attempt[]) => xs.map((a) => ({ label: altLabel(angle.get(a.pid) && !a.view ? angle.get(a.pid)! : a.label, a.view, a.scope), spec: a.spec }));
+
   if (!chosen) {
-    void Promise.allSettled(altJobs);
-    return done("no_match", undefined, [], `No table found that shows this request${tried.length ? ` (checked ${tried.join(", ")})` : ""}.`);
+    // Never a dead end when verified views exist: one clean verified view is shown; otherwise the user picks.
+    await gather(ALT_MIN_WAIT_MS(), true);
+    if (action === "chart" && kept.length === 1 && kept[0].clean && kept[0].verdict === "good") {
+      step("alternatives", `${kept[0].pid}: the only verified view; shown`, "rule");
+      return done("ok", kept[0].spec, [], undefined, kept[0].view, []);
+    }
+    const why = action === "refuse" ? (pick.reason?.trim() || "No Statistics Canada table publishes exactly this measure.")
+      : action === "clarify" ? (pick.reason?.trim() || "This could mean several different tables.")
+      : vfail ? "No table shows exactly this." : "No table shows all of this.";
+    const said = /[.!?]$/.test(why) ? why : `${why}.`;
+    if (kept.length) return done("need_more", undefined, asAlts(kept), `${said} Verified views that come close are listed below.`, undefined, kept.map((a) => a.view));
+    return done("no_match", undefined, [], `${said} No related table has a verified view for this request.`);
   }
   if (!best && fallback) step("freshness", `${fallback.pid} data ends ${fallback.summary.last}; no current table found`, "rule");
 
-  // ---- Alternatives: keep good, distinct ones that finished within the budget.
-  const tWait = performance.now();
-  const budget = Math.max(0, ALT_BUDGET_MS() - (tWait - tAlt));
-  const settled: (Attempt | undefined)[] = new Array(altJobs.length);
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  await Promise.race([
-    Promise.all(altJobs.map((j, i) => j.then((x) => { settled[i] = x; }))),
-    new Promise((r) => { timer = setTimeout(r, budget); }),
-  ]);
-  clearTimeout(timer);
-  lap("alternatives", tWait); // extra wait after the main answer
-  span("alternatives", tAlt);
-  const seen = new Set([specKey(chosen.spec), visibleKey(chosen.view)]);
-  const usedPids = new Set(chosen.spec.layers.map((l) => l.pid));
-  const alternatives: PlanResult["alternatives"] = [];
-  const altViews: (ViewResult | undefined)[] = [];
-  for (const a of settled) {
-    if (!a || alternatives.length >= MAX_ALTERNATIVES) continue;
-    if (a.verdict !== "good" && !(a.verdict === "stale_ok" && chosen.verdict !== "good")) continue;
-    const vk = visibleKey(a.view);
-    if (usedPids.has(a.pid) || seen.has(specKey(a.spec)) || seen.has(vk)) continue;
-    usedPids.add(a.pid);
-    seen.add(specKey(a.spec));
-    seen.add(vk);
-    alternatives.push({ label: (angle.get(a.pid) || a.label).slice(0, 80), spec: a.spec });
-    altViews.push(a.view);
-  }
-  step("alternatives", `${alternatives.length} kept of ${altPids.length} (${settled.filter((x) => x !== undefined).length} finished in time)`, "rule");
-  return done("ok", chosen.spec, alternatives, undefined, chosen.view, altViews);
-
-  /** Second layer for a comparison: each side must be shown by one of the two layers; neither layer may miss a place or product. */
-  async function secondLayer(cube: CubeInfo, sel: Selection, pid2: string): Promise<{ spec: ViewSpec; issues: string[] } | undefined> {
-    const cube2 = await cubeOf(pid2);
-    if (!cube2) return undefined;
-    const m2 = await membersOf(pid2, cube2);
-    const noCmp: MemberContext = { ...ctx, intent: { ...intent, compare: null } };
-    const hard = [...checkAsk(cube, sel, noCmp), ...checkAsk(cube2, m2.selection, noCmp)].filter(hardIssue);
-    const said = (c: CubeInfo, s: Selection) => new Set([...tokens(c.title), ...[...s.picks.values()].flat().flatMap((x) => tokens(x.label))]);
-    const a = said(cube, sel);
-    const b = said(cube2, m2.selection);
-    const miss = (intent.compare ?? []).filter((side) => { const st = tokens(side); return st.length > 0 && !st.some((x) => a.has(x) || b.has(x)); });
-    const issues = [...hard, ...(miss.length ? [`compared side not in either table: ${miss.join(", ")}`] : [])];
-    return { spec: buildSpec(cube, sel, intent, [{ cube: cube2, sel: m2.selection }]), issues };
-  }
+  await gather(0, false);
+  return done("ok", chosen.spec, asAlts(kept), undefined, chosen.view, kept.map((a) => a.view));
 }
 
 /** What the user sees: chart title plus series names. Empty views get a unique key so they never collide. */
+/** Phrases whose member coordinates are looked up: compared sides, member words, the statistic and the topic. No places. */
+export function coordPhrases(intent: Intent, ruleTopic: string): string[] {
+  const placeL = new Set(intent.places.map((p) => p.toLowerCase()));
+  const sides = intent.places.length < 2 ? intent.compare ?? [] : [];
+  return [...new Set([...sides, ...intent.member_hints, intent.topic, intent.requested_statistic ?? "", ruleTopic]
+    .map((x) => x.trim()).filter((x) => x && !placeL.has(x.toLowerCase())))];
+}
+
 export function visibleKey(v: ViewResult | undefined): string {
   const title = String(v?.title ?? "").trim().toLowerCase();
   const names = (v?.series ?? []).map((x) => String(x.name ?? "").trim().toLowerCase()).filter(Boolean).sort();
@@ -441,3 +601,4 @@ const sideKey = (it: Intent) => (it.compare ?? []).map((x) => x.toLowerCase().tr
 export function sameCompare(a: Intent, b: Intent): boolean { return sideKey(a) === sideKey(b); }
 
 const rank = (v: Verdict) => ({ good: 5, stale_ok: 4, partial: 3, stale: 2, empty: 1, error: 0 })[v];
+

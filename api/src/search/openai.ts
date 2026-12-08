@@ -23,15 +23,31 @@ const PRICES: Record<string, [number, number, number]> = {
   "gpt-5-mini": [0.25, 0.025, 2],
   "gpt-5-nano": [0.05, 0.005, 0.4],
   "gpt-5": [1.25, 0.125, 10],
+  // U2B bake-off: fast OSS providers (list prices, USD per 1M tokens; checked Dec 2026, estimates).
+  "groq:openai/gpt-oss-20b": [0.075, 0.0375, 0.3],
+  "groq:openai/gpt-oss-120b": [0.15, 0.075, 0.6],
+  "groq:qwen/qwen3.8-27b": [0.29, 0.29, 0.59],
+  "cerebras:gpt-oss-120b": [0.25, 0.25, 0.69],
+  "cerebras:qwen-3.8-27b": [0.4, 0.4, 0.8],
 };
 
 export function price(model: string, input: number, cached: number, output: number): number {
   const key = Object.keys(PRICES).sort((a, b) => b.length - a.length).find((k) => model.startsWith(k));
   const p = key ? PRICES[key] : PRICES["gpt-4.1-mini"];
+  if (!key && /^(groq|cerebras):/.test(model)) return ((input) * 0.15 + output * 0.6) / 1e6;
   return ((input - cached) * p[0] + cached * p[1] + output * p[2]) / 1e6;
 }
 
-export const hasOpenAi = () => Boolean(process.env.OPENAI_API_KEY);
+/** U2B: true when any chat provider is configured (OpenAI, or Groq / Cerebras via "groq:" / "cerebras:" model prefixes). */
+export const hasOpenAi = () => Boolean(process.env.OPENAI_API_KEY || process.env.GROQ_API_KEY || process.env.CEREBRAS_API_KEY);
+
+/** "groq:openai/gpt-oss-20b" -> Groq endpoint; "cerebras:gpt-oss-120b" -> Cerebras; anything else -> OpenAI. */
+export function provider(model: string): { url: string; key: string | undefined; model: string; name: string } {
+  const m = /^(groq|cerebras):(.+)$/.exec(model);
+  if (m?.[1] === "groq") return { name: "groq", url: "https://api.groq.com/openai/v1", key: process.env.GROQ_API_KEY, model: m[2] };
+  if (m?.[1] === "cerebras") return { name: "cerebras", url: "https://api.cerebras.ai/v1", key: process.env.CEREBRAS_API_KEY, model: m[2] };
+  return { name: "openai", url: process.env.OPENAI_BASE_URL || "https://api.openai.com/v1", key: process.env.OPENAI_API_KEY, model };
+}
 
 /** Dev benchmark (AKI-123): gpt-5.4-mini with reasoning "none" beat gpt-4.1-mini, gpt-4o-mini and gpt-5-nano on quality and latency. */
 export const DEFAULT_MODEL = "gpt-5.4-mini";
@@ -42,10 +58,13 @@ export function reasoningEffort(model: string): string {
 }
 
 export const MODELS = {
-  get intent() { return process.env.STATCAN_INTENT_MODEL || DEFAULT_MODEL; },
+  get intent() { return process.env.STATCAN_INTENT_MODEL || (process.env.CEREBRAS_API_KEY ? BIND_DEFAULT : DEFAULT_MODEL); },
   get picker() { return process.env.STATCAN_PICKER_MODEL || DEFAULT_MODEL; },
-  get members() { return process.env.STATCAN_MEMBERS_MODEL || DEFAULT_MODEL; },
+  get members() { return process.env.STATCAN_MEMBERS_MODEL || (process.env.CEREBRAS_API_KEY ? BIND_DEFAULT : DEFAULT_MODEL); },
+  /** U2E: the one pick_and_bind call. Cerebras gpt-oss-120b (low reasoning) when its key is set, else OpenAI. */
+  get bind() { return process.env.STATCAN_BIND_MODEL || (process.env.CEREBRAS_API_KEY ? BIND_DEFAULT : DEFAULT_MODEL); },
 };
+export const BIND_DEFAULT = "cerebras:gpt-oss-120b";
 
 export class LlmError extends Error {
   readonly usage?: LlmUsage;
@@ -56,20 +75,24 @@ export async function chatJson<T>(opts: {
   model: string; system: string; user: string; schemaName: string; schema: Record<string, unknown>;
   timeoutMs?: number; signal?: AbortSignal; maxTokens?: number; label?: string;
 }): Promise<LlmCall<T>> {
-  const key = process.env.OPENAI_API_KEY;
-  if (!key) throw new LlmError("OPENAI_API_KEY is not set");
+  const pv = provider(opts.model);
+  const key = pv.key;
+  if (!key) throw new LlmError(`${pv.name} API key is not set`);
   const t = performance.now();
-  const reasoning = /^(gpt-5|o\d)/.test(opts.model);
+  const reasoning = /^(gpt-5|o\d)/.test(pv.model);
+  const oss = pv.name !== "openai";
   const timeout = AbortSignal.timeout(opts.timeoutMs ?? 6000);
   const body: Record<string, unknown> = {
-    model: opts.model,
+    model: pv.model,
     messages: [{ role: "system", content: opts.system }, { role: "user", content: opts.user }],
     response_format: { type: "json_schema", json_schema: { name: opts.schemaName, strict: true, schema: opts.schema } },
-    ...(reasoning ? { reasoning_effort: reasoningEffort(opts.model), // reasoning tokens count toward the cap
+    ...(oss ? { temperature: 0, max_completion_tokens: (opts.maxTokens ?? 800) + 700,
+      ...(/gpt-oss/.test(pv.model) ? { reasoning_effort: process.env.STATCAN_OSS_REASONING || "low" } : {}) }
+      : reasoning ? { reasoning_effort: reasoningEffort(opts.model), // reasoning tokens count toward the cap
       max_completion_tokens: (opts.maxTokens ?? 800) + (reasoningEffort(opts.model) === "none" ? 0 : 1500) }
       : { temperature: 0, seed: 7, max_tokens: opts.maxTokens ?? 800 }), // seed: best-effort repeatable answers
   };
-  const res = await fetch(`${process.env.OPENAI_BASE_URL || "https://api.openai.com/v1"}/chat/completions`, {
+  const res = await fetch(`${pv.url}/chat/completions`, {
     method: "POST",
     headers: { authorization: `Bearer ${key}`, "content-type": "application/json" },
     body: JSON.stringify(body),
@@ -85,7 +108,7 @@ export async function chatJson<T>(opts: {
   const output = json.usage?.completion_tokens ?? 0;
   const usage: LlmUsage = { model: opts.model, input, cached, output, usd: price(opts.model, input, cached, output),
     ms: performance.now() - t, label: opts.label, start: t, end: performance.now() };
-  if (!res.ok) throw new LlmError(`OpenAI HTTP ${res.status}: ${String(json.error?.message ?? "").slice(0, 200)}`, usage);
+  if (!res.ok) throw new LlmError(`${pv.name} HTTP ${res.status}: ${String(json.error?.message ?? "").slice(0, 200)}`, usage);
   const content = json.choices?.[0]?.message?.content;
   if (!content) throw new LlmError(json.choices?.[0]?.message?.refusal ? "model refused" : "empty model output", usage);
   try {
