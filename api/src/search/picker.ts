@@ -316,7 +316,7 @@ export function readingOf(intent: Intent): string {
     intent.places.length && `places: ${intent.places.join(", ")}`, intent.geo_scope !== "national" && `geography: ${intent.geo_scope}`,
     intent.compare && `compare: ${intent.compare.join(" | ")}`, intent.is_broad && "broad topic: pick the headline table",
     intent.transform && intent.transform !== "level" && `change asked (${intent.transform}): the chart computes it from the plain level series`,
-    intent.time && `time asked: ${intent.time.preset ?? `${intent.time.from ?? ""}..${intent.time.to ?? ""}`}; monthly or quarterly data covers any year range`,
+    intent.time && `time asked: ${intent.time.ago ? `change since ${intent.time.ago} months before the latest period` : intent.time.preset ?? `${intent.time.from ?? ""}..${intent.time.to ?? ""}`}; monthly or quarterly data covers any year range`,
   ].filter(Boolean).join("\n");
 }
 

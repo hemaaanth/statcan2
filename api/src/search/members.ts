@@ -8,7 +8,7 @@
  * members and headcounts-for-dollars are rejected deterministically and replaced by the heuristic choice.
  */
 import type { ChartType, CubeDimension, CubeInfo, CubeMember, DimensionSel, TimeWindow, Transform, ViewSpec } from "../spec.ts";
-import { acronym, TIME_ASK, type Intent } from "./intent.ts";
+import { acronym, monthsBefore, TIME_ASK, type Intent } from "./intent.ts";
 import { chatJson, hasOpenAi, llmErrorCode, MODELS, type LlmUsage } from "./openai.ts";
 import { PROVINCES } from "./places.ts";
 import { TIME_WORDS, TRANSFORM_WORDS } from "./hybrid.ts";
@@ -601,12 +601,15 @@ export async function selectMembers(cube: CubeInfo, ctx: MemberContext, signal?:
 
 // ---------------------------------------------------------------- spec
 
-export function timeWindow(intent: Intent): TimeWindow {
+/** The view window. A relative `ago` start counts back from `latest` (the table's period_max); the wall clock is used only
+ * when the table has no period_max. */
+export function timeWindow(intent: Intent, latest?: string | null): TimeWindow {
   const t = intent.time;
   const w: TimeWindow = {};
   if (!t) w.preset = "10Y";
   else {
-    if (t.from) w.from = t.from;
+    if (t.ago) w.from = monthsBefore(latest || new Date().toISOString().slice(0, 10), t.ago);
+    else if (t.from) w.from = t.from;
     if (t.to) w.to = t.to;
     if (!w.from && !w.to) w.preset = t.preset ?? "10Y";
     else if (t.preset === "max" && !w.from) w.preset = "max";
@@ -676,7 +679,7 @@ export function buildSpec(cube: CubeInfo, sel: Selection, intent: Intent, more: 
   }
   // A change over a window is one value per series: it is drawn as bars.
   const chart: ChartType = intent.chart_type === "bar" || cube.kind === "snapshot" || transform === "pct_change_window" ? "bar" : "line";
-  const spec: ViewSpec = { v: 1, layers: [layerOf(cube, sel), ...more.map((x) => layerOf(x.cube, x.sel))], time: timeWindow(intent), transform,
+  const spec: ViewSpec = { v: 1, layers: [layerOf(cube, sel), ...more.map((x) => layerOf(x.cube, x.sel))], time: timeWindow(intent, all.map((c) => c.period_max ?? "").sort().at(-1)), transform,
     chart: { type: chart } };
   if (intent.index_base && transform === "index_first") spec.index_base = intent.index_base;
   return spec;

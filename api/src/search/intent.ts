@@ -12,7 +12,15 @@ import { dirname, join } from "node:path";
 
 export type GeoScope = "national" | "places" | "by_province" | "by_cma";
 
-export interface TimeAsk { from?: string; to?: string; preset?: TimePreset }
+/** `ago`: a relative start, in months before the chosen table's latest published period ("compared to two months ago").
+ * buildSpec resolves it to `from` once the table is known, so a series that lags the calendar still spans two periods. */
+export interface TimeAsk { from?: string; to?: string; preset?: TimePreset; ago?: number }
+
+/** "YYYY-MM", `months` before the month of `date` (an ISO date or "YYYY-MM"). */
+export function monthsBefore(date: string, months: number): string {
+  const start = Number(date.slice(0, 4)) * 12 + Number(date.slice(5, 7)) - 1 - months;
+  return `${Math.floor(start / 12)}-${String((start % 12) + 1).padStart(2, "0")}`;
+}
 
 export interface Intent {
   status: "chart" | "no_match" | "need_more";
@@ -116,7 +124,7 @@ export function parseIndexBase(q: string): { base: string | null; rest: string }
 }
 
 /** Relative and explicit time phrases, deterministic. An index base year is removed first: it is not a window. */
-export function parseTime(q: string, year = CURRENT_YEAR(), month = new Date().getUTCMonth() + 1): { time: TimeAsk | null; explicit: boolean } {
+export function parseTime(q: string, year = CURRENT_YEAR()): { time: TimeAsk | null; explicit: boolean } {
   const lq = parseIndexBase(q).rest;
   let m = lq.match(/\b((?:19|20)\d\d)\s*(?:to|-|–|through|until|and|till)\s*((?:19|20)\d\d)\b/);
   if (m) return { time: { from: m[1], to: m[2] }, explicit: true };
@@ -137,17 +145,13 @@ export function parseTime(q: string, year = CURRENT_YEAR(), month = new Date().g
     }
   }
   // "compared to five years ago": the window is exactly that span, so the change is measured from then to now.
-  // A span of whole years uses that preset or start year; any other span ("six months ago") starts exactly that many
-  // months before the current month (from "YYYY-MM").
+  // The window starts exactly that span before the table's latest period: a year preset (view.ts counts it back from
+  // the latest data) or `ago` months (resolved by buildSpec against the table's period_max), never the wall clock.
   const span = comparedSpan(lq);
   if (span && spanTransform(span) === "pct_change_window") {
-    if (span.months % 12) {
-      const start = year * 12 + month - 1 - span.months;
-      return { time: { from: `${Math.floor(start / 12)}-${String((start % 12) + 1).padStart(2, "0")}` }, explicit: true };
-    }
     const n = span.months / 12;
     if ([2, 5, 10, 20].includes(n)) return { time: { preset: `${n}Y` as TimePreset }, explicit: true };
-    return { time: { from: String(year - n) }, explicit: true };
+    return { time: { ago: span.months }, explicit: true };
   }
   const ago = yearsAgo(lq);
   if (ago !== null) {

@@ -862,24 +862,19 @@ test("time comparison: 'compared to five years ago' is a 5-year window change on
     assert.equal(i.compare, null, q);
   }
   assert.deepEqual(parseTime("gdp compared to a decade ago").time, { preset: "10Y" });
-  assert.deepEqual(parseTime("gdp compared to 7 years ago", 2026).time, { from: "2019" });
+  assert.deepEqual(parseTime("gdp compared to 7 years ago", 2026).time, { ago: 84 });
   for (const q of ["cpi compared to last month", "cpi vs last month", "rent vs the previous month", "sales compared to a month ago", "gdp vs last quarter"]) {
     assert.equal(parseTransform(q), "pct_change_period", q);
     assert.equal(heuristicIntent(q, gaz0).compare, null, q);
   }
   assert.deepEqual(comparedSpan("cpi vs last month"), { months: 1, phrase: "vs last month", period: true });
-  // N months ago (N >= 2) is a window starting exactly N months before the current month: not the previous period,
-  // not a calendar-year start.
-  for (const [q, from] of [["cpi compared to two months ago", "2026-10"], ["rent compared to six months ago", "2026-06"],
-    ["jobs vs 18 months ago", "2025-06"], ["sales compared to two quarters ago", "2026-06"]] as const) {
+  // N months ago (N >= 2) is a window, not the previous period and not a calendar-year start. It is kept relative
+  // (`ago`) and resolved against the chosen table's latest period; see the period_max test below.
+  for (const [q, ago] of [["cpi compared to two months ago", 2], ["rent compared to six months ago", 6],
+    ["jobs vs 18 months ago", 18], ["sales compared to two quarters ago", 6]] as const) {
     assert.equal(parseTransform(q), "pct_change_window", q);
-    assert.deepEqual(parseTime(q, 2026, 12).time, { from }, q);
+    assert.deepEqual(parseTime(q, 2026).time, { ago }, q);
   }
-  assert.deepEqual(parseTime("cpi compared to six months ago", 2027, 3).time, { from: "2026-09" }, "the window crosses a year boundary");
-  const six = heuristicIntent("rent compared to six months ago", gaz0);
-  assert.equal(six.transform, "pct_change_window");
-  assert.match(six.time?.from ?? "", /^\d{4}-\d{2}$/);
-  assert.equal(buildSpec(wageCube(), heuristicSelect(wageCube(), ctxFor("wages")), six).chart.type, "bar");
   assert.equal(comparedSpan("retail data from last month"), null); // names a period, not a comparison
   assert.equal(parseTransform("rent compared to a year ago"), "pct_change_yoy");
   const i = heuristicIntent("wages compared to five years ago", gaz0);
@@ -887,6 +882,38 @@ test("time comparison: 'compared to five years ago' is a 5-year window change on
   assert.equal(spec.transform, "pct_change_window");
   assert.equal(spec.chart.type, "bar"); // view.ts rejects a window change on a line chart
   assert.equal(spec.time.preset, "5Y");
+});
+
+test("time comparison: 'N months ago' counts back from the table's latest period, not the wall clock", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date("2026-12-15T12:00:00Z") }); // the calendar runs ahead of the data
+  const two = heuristicIntent("cpi compared to two months ago", gaz0);
+  assert.deepEqual(two.time, { ago: 2 });
+  const oct = cube("18100004", "Consumer Price Index, monthly", [geo()], { unit_families: ["index"], period_max: "2026-10-01" });
+  const spec = buildSpec(oct, heuristicSelect(oct, ctxFor("cpi")), two);
+  assert.deepEqual(spec.time, { from: "2026-08" }, "Aug 2026 -> Oct 2026, two published months; not Oct -> Oct");
+  assert.equal(spec.transform, "pct_change_window");
+  assert.equal(spec.chart.type, "bar");
+  const six = heuristicIntent("rent compared to six months ago", gaz0);
+  assert.deepEqual(buildSpec({ ...oct, period_max: "2026-03-01" }, heuristicSelect(oct, ctxFor("rent")), six).time, { from: "2025-09" }, "crosses a year");
+  const q2 = heuristicIntent("sales compared to two quarters ago", gaz0);
+  assert.deepEqual(buildSpec({ ...oct, frequency: "Quarterly", period_max: "2026-07-01" }, heuristicSelect(oct, ctxFor("sales")), q2).time, { from: "2026-01" });
+  assert.deepEqual(buildSpec({ ...oct, period_max: null }, heuristicSelect(oct, ctxFor("cpi")), two).time, { from: "2026-10" }, "no period_max: the clock");
+  // Two tables: the later latest period anchors the window.
+  const sep = { ...oct, pid: "18100006", period_max: "2026-09-01" };
+  assert.deepEqual(buildSpec(sep, heuristicSelect(sep, ctxFor("cpi")), two, [{ cube: oct, sel: heuristicSelect(oct, ctxFor("cpi")) }]).time, { from: "2026-08" });
+});
+
+test("verifier: a change over a window with only one published period fails", () => {
+  const c = cube("18100004", "Consumer Price Index, annual", [geo()], { unit_families: ["index"], frequency: "Annual" });
+  const q = "cpi compared to six months ago";
+  const intent = heuristicIntent(q, gaz0);
+  const at = (from: string | null, to: string | null) => {
+    const v = view([{ name: "Canada", unit: "Percent", fam: "percent" }]);
+    return { ...v, spec: { ...v.spec, transform: "pct_change_window" }, period: { from, to } } as ViewResult;
+  };
+  assert.ok(verifyView(at("2025-01-01", "2025-01-01"), c, intent, q, fresh).some((x) => x.check === "transform" && x.hard && /one published period/.test(x.text)));
+  assert.ok(verifyView(at(null, null), c, intent, q, fresh).some((x) => x.check === "transform" && x.hard));
+  assert.deepEqual(verifyView(at("2026-04-01", "2026-10-01"), c, intent, q, fresh).filter((x) => /one published period/.test(x.text)), []);
 });
 
 test("time comparison: 'food vs shelter compared to a year ago' keeps both sides and a one-year change", () => {
@@ -925,7 +952,8 @@ test("verifier: a time-spent or duration ask rejects count, persons, number and 
     assert.deepEqual(verifyView(view([{ name: "Housework", unit: "Hours", fam: "time" }]), c, qi, q, fresh).filter((x) => x.check === "unit"), [], q);
   }
   // A count of people (or a threshold band) is not a duration ask.
-  for (const q of ["number of people working 40 hours or more", "how many workers have long commutes in minutes"]) {
+  for (const q of ["number of people working 40 hours or more", "how many workers have long commutes in minutes",
+    "Number of people who spend 40 hours or more on housework", "how many people spend time on housework"]) {
     assert.deepEqual(verifyView(view([{ name: "Workers", unit: "Persons", fam: "count" }]), c, heuristicIntent(q, gaz0), q, fresh)
       .filter((x) => x.check === "unit" && /time spent/.test(x.text)), [], q);
   }

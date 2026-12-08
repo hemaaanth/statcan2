@@ -34,7 +34,8 @@ const DURATION_WORD = /\b(?:duration|hours?|hrs|minutes?|mins?)\b/;
 const NOT_DURATION_ASK = /\b(?:number of|how many|count of|share of|percent(?:age)? of|proportion of) (?!hours?\b|hrs\b|minutes?\b|mins?\b)|\b\d+(?:\.\d+)? (?:or more )?(?:hours?|hrs|minutes?|mins?)\b/;
 export const timeSpentAsk = (q: string) => {
   const lq = q.toLowerCase().replace(NOT_DURATION, " ");
-  return TIME_SPENT.test(lq) || (DURATION_WORD.test(lq) && !NOT_DURATION_ASK.test(lq));
+  // The count or threshold guard comes first: "number of people who spend 40 hours or more" asks for people.
+  return !NOT_DURATION_ASK.test(lq) && (TIME_SPENT.test(lq) || DURATION_WORD.test(lq));
 };
 
 /** Last non-null date of a series (end of period when given). */
@@ -90,6 +91,10 @@ export function verifyView(view: ViewResult, cube: CubeInfo, intent: Intent, q: 
     else if (countAsk && !RATE_ASK.test(lq) && fams.size && [...fams].every((f) => f === "percent" || f === "rate"))
       out.push({ check: "unit", hard: false, text: `count asked, chart shows ${[...fams].join("/")}` });
   } else if (intent.transform !== "share_of_x") {
+    // A change over a window needs two distinct published periods; one period is a 0% change of a value with itself.
+    const period = view.period ?? { from: null, to: null };
+    if (view.spec?.transform === "pct_change_window" && (!period.from || period.from === period.to))
+      out.push({ check: "transform", hard: true, text: `change over a window has one published period (${period.from ?? "none"})` });
     // U2D #3: a growth/index transform over a series that is already a change is a change of a change.
     const twice = series.filter((s) => CHANGE.test(s.name) || CHANGE.test(s.unit ?? "") || s.coordinate.some((c) => CHANGE.test(c.label)));
     if (twice.length) out.push({ check: "transform", hard: true, text: `growth of a growth series: ${twice[0].name}` });
