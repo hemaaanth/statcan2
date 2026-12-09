@@ -18,10 +18,12 @@
  * Right edge of the box, mono 12. While typing (before the plan runs) a quiet "Enter ↵" says Enter searches now.
  * While a request runs: a pulsing --hot dot and "Searching…" (a plan) or "Loading…" (a view alone), app.js busy().
  */
-.topbar .ask :is(.ask-hint,.ask-status){display:none;flex:none;align-items:center;gap:6px;font:12px/16px var(--mono);white-space:nowrap}
+.topbar .ask :is(.ask-hint,.ask-status){display:none;flex:0 0 auto;align-items:center;gap:6px;font:12px/16px var(--mono);white-space:nowrap}
 .topbar .ask .ask-hint{color:var(--quiet)}
-/* The live region stays mounted (never display:none) so a screen reader announces the first "Searching…"; at rest it is empty, so it takes no room. */
+/* The live region stays mounted (never display:none) so a screen reader announces the first "Searching…". At rest it is
+   empty and collapsed: no width, and the box's 8 px gap before it is cancelled. */
 .topbar .ask .ask-status{display:inline-flex;color:var(--muted)}
+body:not(.loading) .topbar .ask .ask-status{width:0;margin-left:-8px;overflow:hidden}
 body.typing:not(.loading) .ask .ask-hint{display:inline-flex}
 .ask-dot{display:none;width:6px;height:6px;border-radius:50%;background:var(--hot);animation:pulse 1s ease-in-out infinite}
 @keyframes pulse{0%,100%{opacity:1}50%{opacity:.25}}
@@ -51,22 +53,26 @@ main.app{display:flex;align-items:flex-start;min-height:calc(100vh - 56px);max-w
  * outlined links. One row that scrolls sideways when tight (never clipped); each label is cut at 48ch, full text in title.
  */
 .angles-wrap{position:relative;margin-top:8px}
-.angles{display:flex;align-items:center;gap:6px;overflow-x:auto;overflow-y:hidden;scrollbar-width:thin;overscroll-behavior-x:contain;font:12px/16px var(--mono)}
+/* No native scrollbar (trackpad, wheel and touch still scroll it); the edge fades and the ‹ › buttons say there is more. */
+.angles{display:flex;align-items:center;gap:6px;overflow-x:auto;overflow-y:hidden;scrollbar-width:none;-ms-overflow-style:none;overscroll-behavior-x:contain;font:12px/16px var(--mono)}
+.angles::-webkit-scrollbar{display:none}
 .angles-label{flex:none;margin-right:2px;color:var(--quiet);font-size:11px;text-transform:uppercase}
 .angles .angle{flex:none;max-width:48ch;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:5px 9px;border:1px solid var(--line-strong);background:#fff;color:var(--ink)}
 .angles .angle:hover{text-decoration:none;border-color:var(--ink)}
 .angles .angle[aria-current=true]{background:var(--ink);border-color:var(--ink);color:#fff;cursor:default}
 /*
- * More angles off-screen (app.js sets data-more-right / data-more-left on .angles-wrap): a white fade on that edge,
- * and on the right a 1 px outlined `›` that scrolls the row. All of it stays hidden when every angle fits.
+ * More angles off-screen (app.js sets data-more-right / data-more-left on .angles-wrap): a white fade on that edge and
+ * a 1 px outlined button that scrolls the row (`‹` left, `›` right). All of it stays hidden when every angle fits.
  */
-.angles-wrap::before,.angles-wrap::after{content:"";position:absolute;top:0;bottom:0;width:48px;pointer-events:none;opacity:0;transition:opacity .15s}
-.angles-wrap::before{left:0;background:linear-gradient(to left,rgba(255,255,255,0),#fff)}
-.angles-wrap::after{right:0;width:72px;background:linear-gradient(to right,rgba(255,255,255,0),#fff 60%)}
+.angles-wrap::before,.angles-wrap::after{content:"";position:absolute;top:0;bottom:0;width:72px;pointer-events:none;opacity:0;transition:opacity .15s}
+.angles-wrap::before{left:0;background:linear-gradient(to left,rgba(255,255,255,0),#fff 60%)}
+.angles-wrap::after{right:0;background:linear-gradient(to right,rgba(255,255,255,0),#fff 60%)}
 .angles-wrap[data-more-left]::before,.angles-wrap[data-more-right]::after{opacity:1}
-.angles-more{display:none;position:absolute;z-index:1;right:0;top:0;width:28px;height:28px;align-items:center;justify-content:center;padding:0;border:1px solid var(--line-strong);background:#fff;color:var(--ink);font:500 16px/1 var(--sans);cursor:pointer}
-.angles-more:hover{border-color:var(--ink)}
-.angles-wrap[data-more-right] .angles-more{display:inline-flex}
+.angles-more,.angles-prev{display:none;position:absolute;z-index:1;top:0;width:28px;height:28px;align-items:center;justify-content:center;padding:0;border:1px solid var(--line-strong);background:#fff;color:var(--ink);font:500 16px/1 var(--sans);cursor:pointer}
+.angles-more{right:0}
+.angles-prev{left:0}
+.angles-more:hover,.angles-prev:hover{border-color:var(--ink)}
+.angles-wrap[data-more-right] .angles-more,.angles-wrap[data-more-left] .angles-prev{display:inline-flex}
 /* A switch in flight (aria-busy) and the previous question's bar while a new plan runs (aria-disabled, app.js). */
 .angles .angle[aria-busy=true],.angle-list a[aria-busy=true]{cursor:progress}
 .angles .angle[aria-disabled=true],.angle-list a[aria-disabled=true]{opacity:.45;pointer-events:none}

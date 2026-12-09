@@ -215,7 +215,7 @@ els.q.form.addEventListener("submit", (e) => { e.preventDefault(); cancelTyping(
 
 /**
  * The angle bar scrolls sideways. When angles sit off-screen, its wrapper gets `data-more-right` / `data-more-left`:
- * app.css fades that edge, and `data-more-right` shows the `›` button. Checked on scroll, on resize (the builder
+ * app.css fades that edge and shows the `›` (right) or `‹` (left) button. Checked on scroll, on resize (the builder
  * opening, a narrower window) and when fonts load; each paint observes the new bar.
  */
 function angleEdges() {
@@ -235,9 +235,11 @@ document.fonts?.ready.then(angleEdges);
 els.head.addEventListener("scroll", (e) => { if (e.target instanceof Element && e.target.matches(".angles")) angleEdges(); }, true);
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 els.head.addEventListener("click", (e) => {
-  if (!e.target.closest(".angles-more")) return;
+  const btn = e.target.closest(".angles-more, .angles-prev");
+  if (!btn) return;
   const nav = els.head.querySelector(".angles");
-  nav?.scrollBy({ left: Math.max(120, nav.clientWidth * 0.7), behavior: reducedMotion.matches ? "auto" : "smooth" });
+  const step = nav ? Math.max(120, nav.clientWidth * 0.7) : 0;
+  nav?.scrollBy({ left: btn.matches(".angles-prev") ? -step : step, behavior: reducedMotion.matches ? "auto" : "smooth" });
 });
 
 /**

@@ -5,7 +5,7 @@
  * Strict guard: only shown ids and shown coordinates are accepted; anything else is dropped and recorded.
  */
 import type { TableDoc } from "./backend.ts";
-import { SYN, TIME_ASK, type Intent } from "./intent.ts";
+import { SYN, TIME_ASK, withoutPriceIdiom, type Intent } from "./intent.ts";
 import { chatJson, DEFAULT_MODEL, hasOpenAi, llmErrorCode, MODELS, type LlmUsage } from "./openai.ts";
 import { docHasPlace, freshness, tokensOf } from "./hybrid.ts";
 import { fold, tokens } from "./text.ts";
@@ -144,7 +144,7 @@ export function unaskedSplits(d: TableDoc, q: string): string[] {
 
 export const PICK_MAX_TOKENS = 150;
 /** Measure and statistic words: whether a table "lacks" them is the measure rule's job, not a missing category. */
-const PICK_GENERIC = new Set(tokens(`total all level value amount average mean median rate rates percent share estimate estimates annual monthly
+export const PICK_GENERIC = new Set(tokens(`total all level value amount average mean median rate rates percent share estimate estimates annual monthly
   quarterly weekly yearly seasonally adjusted people person persons population count spend spending cost costs price prices expensive cheap
   index indexed growth change number many much`));
 
@@ -188,7 +188,8 @@ export const TIER_TEXT: Record<string, string> = { historical_archived: "discont
 const env = (k: string, d: number) => { const v = Number(process.env[k]); return Number.isFinite(v) && process.env[k] !== "" && process.env[k] !== undefined ? v : d; };
 
 /** U2D: unit family the query asks for in its own words (unit grammar, not a topic list). */
-export function askedFamily(q: string, intent: Intent): string | null {
+export function askedFamily(q0: string, intent: Intent): string | null {
+  const q = withoutPriceIdiom(q0); // "cost of living" asks for the CPI, an index
   const t = `${q} ${intent.requested_statistic ?? ""}`.toLowerCase();
   if (/\bindex\b|\bcpi\b/.test(t)) return "index";
   if (TIME_ASK.test(q) && /\b(time|hours?|minutes?|how long|duration)\b/.test(t)) return "time";
@@ -209,7 +210,7 @@ export function promote(q: string, intent: Intent, order: string[], K: number, d
   const deep = order.slice(K, env("STATCAN_PROMOTE_DEPTH", 30)).filter((pid) => docs.has(pid));
   const fam = askedFamily(q, intent);
   const famOk = (pid: string) => !fam || (docs.get(pid)!.unit_families ?? []).includes(fam);
-  const qt = [...new Set(tokens(`${q} ${intent.member_hints.join(" ")}`))].filter((t) => !PICK_GENERIC.has(t) && !/^\d+$/.test(t) && t.length > 2);
+  const qt = [...new Set(tokens(`${withoutPriceIdiom(q)} ${intent.member_hints.join(" ")}`))].filter((t) => !PICK_GENERIC.has(t) && !/^\d+$/.test(t) && t.length > 2);
   const cover = (pid: string) => {
     const d = docs.get(pid)!;
     const have = new Set(tokens(`${d.title} ${(d.measures ?? []).join(" ")} ${d.search_aliases ?? ""} ${(coords.get(pid) ?? []).map((c) => c.label).join(" ")}`));
@@ -224,6 +225,21 @@ export function promote(q: string, intent: Intent, order: string[], K: number, d
   }
   if (!pick) return { slate };
   return { slate: [...slate.slice(0, K - 1), pick], promoted: pick };
+}
+
+/**
+ * Basic topic relevance of one table to the query: the table's title, subjects, measures or aliases share at least one
+ * content word with the query or its topic (places, numbers and measure words aside). A query with no content word left
+ * passes. Used before showing a lone alternative as the answer; general word overlap, no table list.
+ */
+export function topicRelevant(d: TableDoc | undefined, q: string, intent: Intent): boolean {
+  if (!d) return false;
+  const placeT = new Set(intent.places.flatMap((p) => tokens(p)));
+  const qt = [...new Set(tokens(`${withoutPriceIdiom(q)} ${intent.topic}`))]
+    .filter((t) => !PICK_GENERIC.has(t) && !placeT.has(t) && !/^\d+$/.test(t) && t.length > 2);
+  if (!qt.length) return true;
+  const have = new Set(tokens(`${d.title} ${d.search_title} ${d.subjects.join(" ")} ${(d.measures ?? []).join(" ")} ${d.search_aliases ?? ""}`));
+  return qt.some((t) => have.has(t));
 }
 
 /**
@@ -289,8 +305,11 @@ action: "chart" when a candidate publishes the query's main measure; "clarify" w
 the closest); "refuse" only for data Statistics Canada does not publish (another country's own statistics, a non-statistical
 topic, a pure "why" question).
 pid: the best candidate id ("none" unless action is chart).
-- It must publish the measure asked: average prices (not a price index) when a price is asked, dollars for pay or income,
-  counts for "how many", rates for "rate", time units for time spent. "lacks: X" means the table has no category or place X.
+- It must publish the measure asked: average or median dollar prices (not a price index) only when the query asks for an
+  average, median or dollar price; dollars for pay or income, counts for "how many", rates for "rate", time units for time
+  spent. A general ask about prices or price changes ("X prices", "cost of living") accepts the official price index of X
+  (consumer, housing, product price index) as the chart; never refuse or clarify it for being an index.
+  "lacks: X" means the table has no category or place X.
 - Prefer the economy-wide, all-population table of the primary survey over a narrow program, sector or sub-population
   (benefit program, court cases, one industry, one worker type) unless the query asks for it. "scope: X" marks such a table.
 - Prefer current tables over archived ones; every named place; a Canada total when no place is named; seasonally adjusted;

@@ -113,7 +113,7 @@ function appPage(state: AppState, meta: PageMeta) {
 <script src="${HIGHCHARTS.src}" integrity="${HIGHCHARTS.integrity}" crossorigin="anonymous" defer></script><script type="module" src="${ASSETS}/app.js"></script></head>
 <body class="app-body" data-status="${p.status}">
 <header class="topbar app-top">${logo()}
-  <form class="ask" method="get" action="/" role="search"><span class="prompt">›</span><input id="q" name="q" value="${state.q}" placeholder="What do you want to understand?" aria-label="What do you want to understand?" autocomplete="off" spellcheck="false"><span class="ask-hint" aria-hidden="true">Enter ↵</span><span class="ask-status" role="status" aria-live="polite"><i class="ask-dot" aria-hidden="true"></i><span id="ask-status-text"></span></span><div class="progress" aria-hidden="true"></div></form>
+  <form class="ask" method="get" action="/" role="search"><span class="prompt">›</span><input id="q" name="q" value="${state.q}" placeholder="What do you want to understand?" aria-label="What do you want to understand?" autocomplete="off" spellcheck="false"><span class="ask-hint q-status" aria-hidden="true">Enter ↵</span><span class="ask-status q-status" role="status" aria-live="polite"><i class="ask-dot" aria-hidden="true"></i><span id="ask-status-text"></span></span><div class="progress" aria-hidden="true"></div></form>
   <nav><a href="/about">About</a><a href="/api">API</a><a href="/mcp">MCP</a>${DONATE}</nav>
 </header>
 <main class="app">

@@ -4,7 +4,7 @@
  * answers a different question; the engine then tries one more candidate, and offers verified alternatives otherwise.
  */
 import type { CubeInfo, ViewResult } from "../spec.ts";
-import { TIME_ASK, type Intent } from "./intent.ts";
+import { TIME_ASK, withoutPriceIdiom, type Intent } from "./intent.ts";
 import { CHANGE, distinctSides, isGeo } from "./members.ts";
 import { tokens } from "./text.ts";
 import type { Freshness } from "./validate.ts";
@@ -66,7 +66,9 @@ export function verifyView(view: ViewResult, cube: CubeInfo, intent: Intent, q: 
   const out: VerifyIssue[] = [];
   const timeAsk = TIME_ASK.test(q);
   // U2D #2: with a time unit named, "spend" means time, never dollars.
-  const lq = timeAsk ? q.toLowerCase().replace(SPEND_VERB, " ") : q.toLowerCase();
+  // "cost of living" names the CPI, not a dollar cost: the idiom is read as the measure before the dollar check.
+  const lq0 = withoutPriceIdiom(q.toLowerCase());
+  const lq = timeAsk ? lq0.replace(SPEND_VERB, " ") : lq0;
   const series = view.series.filter((s) => !s.hidden);
   const rawStat = `${intent.requested_statistic ?? ""}`.toLowerCase();
   const stat = timeAsk ? rawStat.replace(SPEND_VERB, " ").replace(/\b(dollars?|expenditures?|cost)\b/g, " ") : rawStat;

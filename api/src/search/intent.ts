@@ -93,6 +93,16 @@ export function queryAcronyms(q: string): string[] {
 export const TIME_ASK = /\b(time|hours?|hrs|minutes?|mins?|days?|weeks?|duration|how long)\b/i;
 export const SPEND_WORD = /^(spend|spends|spending|spent)$/i;
 
+/**
+ * Everyday words for the overall price level ("cost of living", "living costs", "living expenses"). The official measure
+ * is the Consumer Price Index; these words never ask for a dollar amount. A general phrase rule, not a table list.
+ */
+export const PRICE_LEVEL_IDIOM = /\b(?:costs? of living|cost-of-living|living (?:costs?|expenses?))\b/gi;
+export const PRICE_LEVEL_TOPIC = "consumer price index";
+export const priceLevelIdiom = (q: string) => new RegExp(PRICE_LEVEL_IDIOM.source, "i").test(q);
+/** The query with each price-level idiom replaced by the official measure name (dollar and price word checks use this). */
+export const withoutPriceIdiom = (q: string) => q.replace(PRICE_LEVEL_IDIOM, PRICE_LEVEL_TOPIC);
+
 /** Query word -> phrase as published in member labels. */
 export const SYN: Record<string, string> = {
   youth: "15 to 24 years", young: "15 to 24 years", senior: "65 years and over", seniors: "65 years and over", elderly: "65 years and over",
@@ -308,7 +318,10 @@ export function rewriteQuestion(q: string): string {
 
 /** Deterministic intent (offline, or when the LLM call fails). */
 export function heuristicIntent(q0: string, gaz: Gazetteer): Intent {
-  const q = process.env.STATCAN_U2B_PARSER === "0" ? q0 : rewriteQuestion(q0);
+  // "cost of living" reads as the CPI before anything else: no dollar or "price" statistic, no "cost" synonym.
+  const idiom = priceLevelIdiom(q0);
+  const q1 = idiom ? withoutPriceIdiom(q0) : q0;
+  const q = process.env.STATCAN_U2B_PARSER === "0" ? q1 : rewriteQuestion(q1);
   const lq = fold(q).trim();
   const base: Intent = {
     status: "chart", reason: "", search_phrases: [], topic: "", places: [], geo_scope: "national", time: null, historical: false, index_base: null,
@@ -339,7 +352,7 @@ export function heuristicIntent(q0: string, gaz: Gazetteer): Intent {
   const acr = queryAcronyms(lq);
   // U2D: "spend time / hours" is time use, not expenditure: no dollar synonym when a time unit is asked.
   const timeAsk = TIME_ASK.test(lq);
-  const syn = [...new Set(ws.filter((w) => SYN[w] && !(timeAsk && SPEND_WORD.test(w))).map((w) => SYN[w]))];
+  const syn = [...new Set([...ws.filter((w) => SYN[w] && !(timeAsk && SPEND_WORD.test(w))).map((w) => SYN[w]), ...(idiom ? [SYN.inflation] : [])])];
   const phrase = [content, ...acr].join(" ").replace(/\s+/g, " ").trim() || lq;
   const ct = tokens(content).filter((t) => !TRANSFORM_WORDS.has(t) && !TIME_WORDS.has(t));
   const compare = sides.length === 2 ? categorySides(sides) : null;
@@ -353,8 +366,10 @@ export function heuristicIntent(q0: string, gaz: Gazetteer): Intent {
     transform: parseTransform(q) ?? "level",
     is_comparison: Boolean(compare) || places.length >= 2,
     compare,
-    is_broad: ct.length <= 2 && !places.length && !acr.length && !compare && !/\d/.test(lq) && ws.length <= 2,
-    requested_statistic: requestedStatistic(lq),
+    // A price-level idiom alone ("cost of living", "cost of living in 2020") is the headline CPI.
+    is_broad: !places.length && !compare && (idiom ? tokens(content).every((t) => tokens(PRICE_LEVEL_TOPIC).includes(t) || TRANSFORM_WORDS.has(t) || TIME_WORDS.has(t))
+      : ct.length <= 2 && !acr.length && !/\d/.test(lq) && ws.length <= 2),
+    requested_statistic: idiom ? null : requestedStatistic(lq),
     member_hints: syn,
   };
 }
@@ -462,7 +477,8 @@ export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal)
     intent: {
       status, reason,
       search_phrases: phrases.length ? [h.search_phrases[0] ?? q, ...phrases.filter((p) => fold(p) !== fold(h.search_phrases[0] ?? ""))].slice(0, 5) : h.search_phrases,
-      topic: acronymTopic(q, r.topic?.trim() || h.topic),
+      // A price-level idiom fixes the topic to the CPI: the model may read "cost" as a dollar price.
+      topic: priceLevelIdiom(q) ? h.topic : acronymTopic(q, r.topic?.trim() || h.topic),
       places,
       geo_scope: scope,
       time, historical: isHistorical(time), index_base: h.index_base,
@@ -470,9 +486,9 @@ export async function llmIntent(q: string, gaz: Gazetteer, signal?: AbortSignal)
       chart_type: null,
       is_comparison: Boolean(categorySides(r.compare_sides)) || h.is_comparison,
       compare: h.compare ?? categorySides(r.compare_sides)?.slice(0, 4) ?? null,
-      is_broad: Boolean(r.is_broad) && !places.length && !h.compare,
+      is_broad: (priceLevelIdiom(q) ? h.is_broad : Boolean(r.is_broad)) && !places.length && !h.compare,
       // U2D: with a time unit asked, a dollar statistic read from "spend" is dropped (time use, not expenditure).
-      requested_statistic: TIME_ASK.test(q) && /\b(dollars?|spend\w*|expenditures?|cost)\b/i.test(r.requested_statistic ?? "") ? h.requested_statistic
+      requested_statistic: priceLevelIdiom(q) ? h.requested_statistic : TIME_ASK.test(q) && /\b(dollars?|spend\w*|expenditures?|cost)\b/i.test(r.requested_statistic ?? "") ? h.requested_statistic
         : r.requested_statistic ?? h.requested_statistic,
       member_hints: [...new Set([...(r.member_hints ?? []), ...h.member_hints])].slice(0, 8),
       caveat: null,
