@@ -229,13 +229,14 @@ export function promote(q: string, intent: Intent, order: string[], K: number, d
 
 /**
  * Basic topic relevance of one table to the query: the table's title, subjects, measures or aliases share at least one
- * content word with the query or its topic (places, numbers and measure words aside). A query with no content word left
+ * content word with the query, its topic or its expanded phrases (places, numbers and measure words aside). A query with no content word left
  * passes. Used before showing a lone alternative as the answer; general word overlap, no table list.
  */
 export function topicRelevant(d: TableDoc | undefined, q: string, intent: Intent): boolean {
   if (!d) return false;
   const placeT = new Set(intent.places.flatMap((p) => tokens(p)));
-  const qt = [...new Set(tokens(`${withoutPriceIdiom(q)} ${intent.topic}`))]
+  // The expanded phrases and hints carry acronym expansions and topic synonyms ("nhpi", "jobs" -> labour force).
+  const qt = [...new Set(tokens(`${withoutPriceIdiom(q)} ${intent.topic} ${intent.search_phrases.join(" ")} ${intent.member_hints.join(" ")}`))]
     .filter((t) => !PICK_GENERIC.has(t) && !placeT.has(t) && !/^\d+$/.test(t) && t.length > 2);
   if (!qt.length) return true;
   const have = new Set(tokens(`${d.title} ${d.search_title} ${d.subjects.join(" ")} ${(d.measures ?? []).join(" ")} ${d.search_aliases ?? ""}`));

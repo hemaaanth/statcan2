@@ -1,27 +1,27 @@
 /*
- * Top bar, every page (app screen and document pages): wordmark at left, nav at right, and the search box centred on
- * the viewport (not on the space left between them) at one width, so it sits at the same x, y and width everywhere.
- * No rule under the bar. Phones: the box fills the space after the wordmark (the nav is hidden there). Between 901 and
- * 1207 px a centred 640 px box would run under the nav, so the box sits in flow between the wordmark and the nav there.
+ * Top bar, every page (app screen and document pages): wordmark at left, nav at right, and the search box between
+ * them. No rule under the bar. Above 900 px the bar is a 3-column grid `1fr minmax(0,640px) 1fr`: the box takes up to
+ * 640 px in the middle column and the side columns never go below their content, so the box can never run under the
+ * wordmark or the nav at any width. The padding is the same on both sides (the nav pulls back into the right padding),
+ * so when both sides have room the box is centred on the viewport and sits at the same x, y and width on every page.
+ * Phones (900 px and below): a flex row, the box fills the space after the wordmark (the nav is hidden there).
  * Every page uses the same `.ask` box, placeholder and typing demo. Inside the box: prompt, input (takes the free room,
  * may shrink to 0) and the in-flow status (never shrinks); nothing in it is absolutely placed except the progress line.
  */
-.topbar{position:relative;height:56px;display:flex;align-items:center;gap:24px;padding:0 24px 0 48px;border-bottom:0;background:#fff}
-.topbar nav{margin-left:auto;align-items:center}
+.topbar{position:relative;height:56px;display:grid;grid-template-columns:1fr minmax(0,640px) 1fr;align-items:center;column-gap:24px;
+  padding:0 48px;border-bottom:0;background:#fff}
+.topbar .brand{justify-self:start}
+.topbar nav{justify-self:end;margin-left:0;margin-right:-24px;align-items:center}
 .topbar nav a.donate{height:32px;display:inline-flex;align-items:center;padding:0 12px;border:1px solid var(--line-strong);color:var(--ink)}
-.topbar .ask{position:absolute;left:50%;top:8px;transform:translateX(-50%);width:min(640px,calc(100vw - 2 * 220px));height:40px;
+.topbar .ask{position:relative;grid-column:2;width:auto;height:40px;
   display:flex;align-items:center;gap:8px;min-width:0;padding:0;border:0;border-bottom:2px solid var(--ink);background:transparent}
 .topbar .ask .prompt{flex:0 0 auto;margin-right:4px;color:var(--hot);font:500 18px/22px var(--mono)}
 .topbar .ask input{flex:1 1 0;min-width:0;border:0;outline:0;background:transparent;font:500 18px/24px var(--sans);color:var(--ink)}
-@media (min-width:901px) and (max-width:1207px){
-  .topbar .ask{position:relative;inset:auto;transform:none;flex:1 1 auto;width:auto;max-width:640px;margin:0 auto}
-  .topbar nav{margin-left:0}
-}
 .topbar .ask input::placeholder{color:var(--quiet)}
 @media (max-width:900px){
-  .topbar{padding:0 12px;gap:12px}
+  .topbar{display:flex;padding:0 12px;gap:12px}
   .topbar .brand-version{display:none}
   .topbar nav{display:none}
-  .topbar .ask{position:relative;inset:auto;transform:none;width:auto;flex:1;min-width:0}
+  .topbar .ask{flex:1;min-width:0}
   .topbar .ask input{font-size:16px}
 }

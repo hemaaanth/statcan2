@@ -56,7 +56,7 @@ test("ok with alternatives: angle bar under the sub line, the main chart active 
   assert.equal(decodeSpec(href.searchParams.get("s")!).layers[0].pid, "18100268");
   // The bar sits in a wrapper with the `›` scroll button after it; only app.js (on overflow) sets data-more-*, so the
   // server-rendered bar shows no fade and no button.
-  assert.match(p.head, /<div class="angles-wrap"><nav class="angles"[^]*<\/nav><button type="button" class="angles-prev" tabindex="-1" aria-label="Scroll to previous angles">‹<\/button><button type="button" class="angles-more" tabindex="-1" aria-label="Scroll to more angles">›<\/button><\/div>/);
+  assert.match(p.head, /<div class="angles-wrap"><button type="button" class="angles-prev" aria-label="Scroll to previous angles">‹<\/button><nav class="angles"[^]*<\/nav><button type="button" class="angles-more" aria-label="Scroll to more angles">›<\/button><\/div>/);
   assert.doesNotMatch(p.head, /data-more-/);
 });
 

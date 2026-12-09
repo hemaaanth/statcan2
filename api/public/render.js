@@ -430,9 +430,11 @@ function angleBar(angles, q, view) {
     const text = i === angles.active ? label(a, i) : (a.label ? altLabel(a, active.spec) : label(a, i));
     return `<a class="angle" href="${esc(specHref(q, a.spec))}" data-angle-idx="${i}" title="${esc(label(a, i))}"${i === angles.active ? ' aria-current="true"' : ""}>${esc(text)}</a>`;
   };
-  return `<div class="angles-wrap"><nav class="angles" aria-label="Angles"><span class="angles-label">Angles</span>${cell(active, angles.active)}${others.map(({ a, i }) => cell(a, i)).join("")}</nav>`
-    + `<button type="button" class="angles-prev" tabindex="-1" aria-label="Scroll to previous angles">‹</button>`
-    + `<button type="button" class="angles-more" tabindex="-1" aria-label="Scroll to more angles">›</button></div>`;
+  // The ‹ and › buttons are hidden (display:none, so out of the Tab order) until app.js marks that edge as having angles
+  // off-screen; then they are in the Tab order. ‹ comes first in the markup so Tab meets ‹, the angles, then ›.
+  return `<div class="angles-wrap"><button type="button" class="angles-prev" aria-label="Scroll to previous angles">‹</button>`
+    + `<nav class="angles" aria-label="Angles"><span class="angles-label">Angles</span>${cell(active, angles.active)}${others.map(({ a, i }) => cell(a, i)).join("")}</nav>`
+    + `<button type="button" class="angles-more" aria-label="Scroll to more angles">›</button></div>`;
 }
 
 /** need_more with verified angles: the user picks one; each is a plain link to its chart without JS. */

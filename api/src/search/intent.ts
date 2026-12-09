@@ -95,13 +95,16 @@ export const SPEND_WORD = /^(spend|spends|spending|spent)$/i;
 
 /**
  * Everyday words for the overall price level ("cost of living", "living costs", "living expenses"). The official measure
- * is the Consumer Price Index; these words never ask for a dollar amount. A general phrase rule, not a table list.
+ * is the Consumer Price Index; these words ask for a dollar amount only when the query says so ("in dollars", "$").
+ * A general phrase rule, not a table list.
  */
 export const PRICE_LEVEL_IDIOM = /\b(?:costs? of living|cost-of-living|living (?:costs?|expenses?))\b/gi;
 export const PRICE_LEVEL_TOPIC = "consumer price index";
-export const priceLevelIdiom = (q: string) => new RegExp(PRICE_LEVEL_IDIOM.source, "i").test(q);
+/** An explicit dollar qualifier: the query asks for a currency amount, so the price-level idiom keeps its own words. */
+export const EXPLICIT_DOLLARS = /\$|\bdollars?\b|\bcad\b/i;
+export const priceLevelIdiom = (q: string) => new RegExp(PRICE_LEVEL_IDIOM.source, "i").test(q) && !EXPLICIT_DOLLARS.test(q);
 /** The query with each price-level idiom replaced by the official measure name (dollar and price word checks use this). */
-export const withoutPriceIdiom = (q: string) => q.replace(PRICE_LEVEL_IDIOM, PRICE_LEVEL_TOPIC);
+export const withoutPriceIdiom = (q: string) => (priceLevelIdiom(q) ? q.replace(PRICE_LEVEL_IDIOM, PRICE_LEVEL_TOPIC) : q);
 
 /** Query word -> phrase as published in member labels. */
 export const SYN: Record<string, string> = {

@@ -297,7 +297,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
   });
 }
 
-test("angle bar overflow: no native scrollbar; fade and ‹ / › only on an edge with angles off-screen; both scroll; nothing when all fit", async (t) => {
+test("angle bar overflow: no native scrollbar; fade and ‹ / › only on an edge with angles off-screen; both scroll and are tabbable when shown; nothing when all fit", async (t) => {
   if (!browser) return t.skip(why);
   const bar = (page: Page) => page.evaluate(() => {
     const w = document.querySelector(".angles-wrap")!, n = w.querySelector(".angles")!;
@@ -334,6 +334,34 @@ test("angle bar overflow: no native scrollbar; fade and ‹ / › only on an edg
   await phone.page.evaluate(() => { document.querySelector(".angles")!.scrollLeft = 60; });
   await phone.page.waitForFunction(() => document.querySelector(".angles-wrap")!.hasAttribute("data-more-left"));
   assert.ok(await noHScroll(phone.page));
+
+  // Keyboard: a shown ‹ / › is in the Tab order (‹ before the angles, › after), a hidden one is not. When the focused
+  // button hides because the row reached that end, focus moves to the other button.
+  const kb = phone.page;
+  const focused = () => kb.evaluate(() => (document.activeElement as HTMLElement | null)?.className ?? "");
+  const focusAngle = (which: "first" | "last") => kb.evaluate((w) => {
+    const as = document.querySelectorAll<HTMLElement>(".angles a.angle");
+    as[w === "first" ? 0 : as.length - 1].focus({ preventScroll: true });
+  }, which);
+  await kb.evaluate(() => { document.querySelector(".angles")!.scrollLeft = 0; });
+  await kb.waitForFunction(() => !document.querySelector(".angles-wrap")!.hasAttribute("data-more-left"));
+  await focusAngle("first");
+  await kb.keyboard.press("Shift+Tab");
+  assert.notEqual(await focused(), "angles-prev", "a hidden ‹ is not in the Tab order");
+  await kb.evaluate(() => { document.querySelector(".angles")!.scrollLeft = 60; });
+  await kb.waitForFunction(() => document.querySelector(".angles-wrap")!.hasAttribute("data-more-left"));
+  await focusAngle("first");
+  await kb.keyboard.press("Shift+Tab");
+  assert.equal(await focused(), "angles-prev", "Shift+Tab from the first angle reaches a shown ‹");
+  await focusAngle("last");
+  await kb.keyboard.press("Tab");
+  assert.equal(await focused(), "angles-more", "Tab from the last angle reaches a shown ›");
+  for (let i = 0; i < 8 && (await focused()) === "angles-more"; i++) { await kb.keyboard.press("Enter"); await kb.waitForTimeout(400); }
+  b = await bar(kb);
+  assert.deepEqual([b.right, b.more, await focused()], [false, "none", "angles-prev"], "› hid at the end: focus moved to ‹");
+  for (let i = 0; i < 8 && (await focused()) === "angles-prev"; i++) { await kb.keyboard.press("Enter"); await kb.waitForTimeout(400); }
+  b = await bar(kb);
+  assert.deepEqual([b.x <= 1, b.left, b.prev, await focused()], [true, false, "none", "angles-more"], "‹ hid at the start: focus moved to ›");
   assert.deepEqual(phone.errors, []);
   await phone.page.close();
 
@@ -345,12 +373,14 @@ test("angle bar overflow: no native scrollbar; fade and ‹ / › only on an edg
 });
 
 // The in-flow status at the right of the box (Enter ↵, Searching…, Loading…) never overlaps the typed text, never passes
-// the box's right edge, and the box never reaches the nav's About link, at phone, tablet and desktop widths.
+// the box's right edge, and the box never reaches the wordmark or the nav's About link, at phone, tablet and desktop
+// widths (1208 and 1240 sit just above the old in-flow breakpoint, where the centred box used to run under About).
 const LONG_Q = "average weekly earnings of registered nurses in british columbia compared with alberta and ontario since 2015";
 const askGeometry = (page: Page, sel: string) => page.evaluate((sel) => {
   const r = (e: Element | null) => { if (!e) return null; const b = e.getBoundingClientRect(); return b.width > 0 && getComputedStyle(e).display !== "none" ? { left: b.left, right: b.right } : null; };
   const about = [...document.querySelectorAll(".topbar nav a")].find((a) => a.textContent!.trim() === "About") ?? null;
   return { form: r(document.querySelector(".topbar .ask")), q: r(document.getElementById("q")), status: r(document.querySelector(sel)), about: r(about),
+    brand: r(document.querySelector(".topbar .brand")), vw: document.documentElement.clientWidth,
     text: document.querySelector(sel)?.textContent?.trim() ?? "" };
 }, sel);
 const assertAsk = (g: Awaited<ReturnType<typeof askGeometry>>, what: string) => {
@@ -358,8 +388,11 @@ const assertAsk = (g: Awaited<ReturnType<typeof askGeometry>>, what: string) => 
   assert.ok(g.status!.right <= g.form!.right + 1, `${what}: the status stays inside the box ${JSON.stringify(g)}`);
   assert.ok(g.q!.right <= g.status!.left + 1, `${what}: the status never overlaps the typed text ${JSON.stringify(g)}`);
   if (g.about) assert.ok(g.status!.right + 8 <= g.about.left && g.form!.right + 8 <= g.about.left, `${what}: clear of the About link ${JSON.stringify(g)}`);
+  assert.ok(g.brand && g.brand.right + 8 <= g.form!.left, `${what}: clear of the wordmark ${JSON.stringify(g)}`);
+  // With room on both sides (wide screens) the box is centred on the viewport, so it sits at the same x on every page.
+  if (g.vw >= 1340) assert.ok(Math.abs((g.form!.left + g.form!.right) / 2 - g.vw / 2) <= 1, `${what}: centred on the viewport ${JSON.stringify(g)}`);
 };
-for (const width of [390, 768, 900, 960, 1024, 1280, 1440]) {
+for (const width of [390, 768, 900, 960, 1024, 1208, 1240, 1280, 1440]) {
   test(`search box at ${width}px: Enter ↵, Searching… and Loading… sit in flow beside the input, inside the box, clear of About`, async (t) => {
     if (!browser) return t.skip(why);
     let holdView = false, releaseView = () => {};

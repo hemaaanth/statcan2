@@ -216,14 +216,24 @@ els.q.form.addEventListener("submit", (e) => { e.preventDefault(); cancelTyping(
 /**
  * The angle bar scrolls sideways. When angles sit off-screen, its wrapper gets `data-more-right` / `data-more-left`:
  * app.css fades that edge and shows the `›` (right) or `‹` (left) button. Checked on scroll, on resize (the builder
- * opening, a narrower window) and when fonts load; each paint observes the new bar.
+ * opening, a narrower window) and when fonts load; each paint observes the new bar. A shown button is in the Tab order;
+ * a hidden one (display:none) is not. When the focused button hides because the row reached that end, focus moves to
+ * the other button if it shows, else to the nearest angle (the last one for `›`, the first one for `‹`).
  */
 function angleEdges() {
   const nav = els.head.querySelector(".angles");
   if (!nav) return;
-  const end = nav.scrollWidth - nav.clientWidth;
-  nav.parentElement.toggleAttribute("data-more-left", nav.scrollLeft > 1);
-  nav.parentElement.toggleAttribute("data-more-right", nav.scrollLeft < end - 1);
+  const wrap = nav.parentElement, end = nav.scrollWidth - nav.clientWidth;
+  const focused = document.activeElement?.closest?.(".angles-more, .angles-prev");
+  const had = focused && wrap.contains(focused) ? (focused.matches(".angles-more") ? "right" : "left") : "";
+  wrap.toggleAttribute("data-more-left", nav.scrollLeft > 1);
+  wrap.toggleAttribute("data-more-right", nav.scrollLeft < end - 1);
+  if (!had || wrap.hasAttribute(`data-more-${had}`)) return;
+  const other = had === "right" ? "left" : "right";
+  const links = nav.querySelectorAll("a.angle");
+  const next = wrap.hasAttribute(`data-more-${other}`) ? wrap.querySelector(other === "left" ? ".angles-prev" : ".angles-more")
+    : links[had === "right" ? links.length - 1 : 0];
+  next?.focus({ preventScroll: true });
 }
 const angleSize = new ResizeObserver(angleEdges);
 function watchAngles() {

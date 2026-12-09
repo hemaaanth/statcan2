@@ -1066,3 +1066,29 @@ test("engine: a lone verified alternative is shown only when it is top 3 and on 
   assert.equal(on.status, "ok", on.reason);
   assert.equal(on.spec!.layers[0].pid, "32100114");
 });
+
+test("topicRelevant: acronym expansions and topic synonyms count (NHPI, jobs); off-topic tables still fail", () => {
+  const nhpi = doc(cube("18100205", "New housing price index, monthly", [geo()]));
+  const lfs = doc(cube("14100287", "Labour force characteristics by province, monthly, seasonally adjusted", [geo()]));
+  const tuition = doc(cube("37100045", "Canadian and international tuition fees by level of study", [geo()]));
+  // The phrases and hints carry the expansion; the query word itself is not in either title.
+  const n = { ...heuristicIntent("nhpi", gaz0), search_phrases: ["nhpi new housing price index"] };
+  assert.equal(topicRelevant(nhpi, "nhpi", n), true);
+  assert.equal(topicRelevant(tuition, "nhpi", n), false);
+  const j = { ...heuristicIntent("jobs", gaz0), search_phrases: ["jobs", "jobs employment labour force"], member_hints: ["employment labour force"] };
+  assert.equal(topicRelevant(lfs, "jobs", j), true);
+  assert.equal(topicRelevant(tuition, "jobs", j), false);
+  assert.equal(topicRelevant(tuition, "cost of living", heuristicIntent("cost of living", gaz0)), false);
+});
+
+test("an explicit dollar qualifier keeps a cost-of-living query in dollars (no CPI rewrite)", () => {
+  for (const q of ["living expenses in dollars", "cost of living in dollars", "cost of living $", "living costs, dollar amounts"]) {
+    const i = heuristicIntent(q, gaz0);
+    assert.doesNotMatch(i.topic, /consumer price index/, q);
+    assert.equal(askedFamily(q, i), "currency", q);
+  }
+  const q = "living expenses in dollars";
+  const c = cube("18100004", "Consumer Price Index, monthly", [geo(), dim(2, "Products and product groups", "category", [member("All-items")])], { unit_families: ["index"] });
+  const iss = verifyView(view([{ name: "All-items", unit: "2002=100", fam: "index" }]), c, heuristicIntent(q, gaz0), q, fresh);
+  assert.ok(iss.some((x) => x.check === "unit" && x.hard), `a CPI index chart does not answer a dollars ask: ${JSON.stringify(iss)}`);
+});
