@@ -11,6 +11,12 @@ ADD --chmod=0444 --checksum=sha256:51f1bd0addd6e859e42c2c8021a5e5461385bb676a649
 ADD --chmod=0444 --checksum=sha256:d241a60d5e8f04cc1b2b3e9ef7a4921b27bf526d9f6050ab90f9267a1f9e5c66 \
     https://huggingface.co/Qdrant/bge-small-en-v1.5-onnx-Q/resolve/${BGE_REV}/tokenizer.json /bge/tokenizer.json
 
+# Search v2 build: git keeps the cards and coord index gzipped (data/ref/search-*.gz). Gunzip them here, so the image
+# holds only the plain files and the server reads them at start with no gunzip step. A corrupt .gz fails the build.
+FROM node:26.12.1-slim AS ref
+COPY data/ref /ref
+RUN gunzip /ref/search-cards.jsonl.gz /ref/search-coords.tsv.gz
+
 FROM node:26.12.1-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/*
@@ -21,7 +27,7 @@ RUN npm ci --omit=dev && npx playwright install --with-deps --only-shell chromiu
 COPY --from=model /bge /app/models/bge-small-en-v1.5
 COPY api/src ./src
 COPY api/public ./public
-COPY data/ref /app/data/ref
+COPY --from=ref /ref /app/data/ref
 ENV NODE_ENV=production HOST=:: PORT=3000 \
     STATCAN_BUILD=/data/wds-full-1 \
     STATCAN_NORMALIZED=/data/wds-full-1/normalized/n8 \
@@ -29,12 +35,12 @@ ENV NODE_ENV=production HOST=:: PORT=3000 \
     STATCAN_EMBEDDINGS=/app/data/ref/table-embeddings.parquet \
     STATCAN_EMBED_MODEL_DIR=/app/models/bge-small-en-v1.5 \
     STATCAN_EMBED_THREADS=2
-# Search v2 build: one generation of tools/search_build/update.py is bundled in data/ref (cards and coord index gzipped),
+# Search v2 build: one generation of tools/search_build/update.py is bundled in data/ref (gunzipped in the ref stage),
 # so the image needs no extra mount. To serve a newer generation, override these four env vars (for example with a
 # read-only mount of the update.py --live DIR at /search and /search/current/... paths; live/current is a relative
 # symlink that update.py swaps atomically, and the server opens the generation it finds at start).
-ENV STATCAN_ENRICH=/app/data/ref/search-cards.jsonl.gz \
-    STATCAN_MEMBER_INDEX=/app/data/ref/search-coords.tsv.gz \
+ENV STATCAN_ENRICH=/app/data/ref/search-cards.jsonl \
+    STATCAN_MEMBER_INDEX=/app/data/ref/search-coords.tsv \
     STATCAN_ACRONYMS=/app/data/ref/search-acronyms.json \
     STATCAN_VECTOR_INDEX=/app/data/ref/table-vectors-bge-small.f16
 EXPOSE 3000

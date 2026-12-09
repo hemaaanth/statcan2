@@ -9,6 +9,7 @@ import { FOREIGN, FOREIGN_OK, FOREIGN_SHORT, PROVINCES, type Gazetteer } from ".
 import { fold, tokens, words, STOP } from "./text.ts";
 import { existsSync } from "node:fs";
 import { readTextMaybeGz } from "./gz.ts";
+import { acronymEntryOk } from "./artifacts.ts";
 import { dirname, join } from "node:path";
 
 export type GeoScope = "national" | "places" | "by_province" | "by_cma";
@@ -60,6 +61,7 @@ export const ACRONYM: Record<string, string> = {
 /**
  * U2D: the auto-acronym index (build/acronyms.py, mined from every catalog title and survey name; no hand list).
  * Path: STATCAN_ACRONYMS, else acronyms.json next to STATCAN_ENRICH. The few hand-written ACRONYM entries above win.
+ * An entry without a non-empty string `expansion` is skipped (acronymEntryOk), so a bad entry never throws later.
  */
 let autoAcr: Map<string, string> | undefined;
 export function autoAcronyms(): Map<string, string> {
@@ -68,10 +70,12 @@ export function autoAcronyms(): Map<string, string> {
   if (process.env.STATCAN_AUTO_ACRONYMS === "0") return autoAcr;
   const p = process.env.STATCAN_ACRONYMS || (process.env.STATCAN_ENRICH ? join(dirname(process.env.STATCAN_ENRICH), "acronyms.json") : "");
   try {
-    if (p && existsSync(p)) for (const [k, v] of Object.entries(JSON.parse(readTextMaybeGz(p)) as Record<string, { expansion: string }>)) autoAcr.set(k, v.expansion);
+    if (p && existsSync(p)) for (const [k, v] of Object.entries(JSON.parse(readTextMaybeGz(p)) as Record<string, unknown>)) if (acronymEntryOk(v)) autoAcr.set(k, v.expansion);
   } catch { /* no index: hand entries only */ }
   return autoAcr;
 }
+/** Tests: forget the loaded auto-acronym index, so the next call reads STATCAN_ACRONYMS again. */
+export function resetAutoAcronyms(): void { autoAcr = undefined; }
 /** Expansion of one query word (hand entry first, then the auto index). */
 export function acronym(w: string): string | undefined {
   const k = w.toLowerCase().replace(/\./g, "");

@@ -8,12 +8,14 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
-import { artifactProblem, checkSearchArtifacts } from "../src/search/artifacts.ts";
+import { acronymEntryOk, artifactProblem, checkSearchArtifacts } from "../src/search/artifacts.ts";
 import { coordRowOk } from "../src/search/artifacts.ts";
 import { CardBuilder, getCardBuilder } from "../src/search/card.ts";
 import { cleanCard, enrichDocs, loadCards } from "../src/search/enrich.ts";
 import type { TableDoc } from "../src/search/backend.ts";
 import { getMemberIndex } from "../src/search/memindex.ts";
+import { acronym, acronymTopic, autoAcronyms, queryAcronyms, resetAutoAcronyms } from "../src/search/intent.ts";
+import { sideTokens } from "../src/search/members.ts";
 import { encodeVectorIndex, VectorIndex } from "../src/search/vectors.ts";
 
 const VEC = "table-vectors-enriched-bge-small.f16";
@@ -268,15 +270,52 @@ test("gzip: a truncated, corrupt or fake .gz is dropped by the check and every l
   assert.throws(() => new CardBuilder(join(d, "cards.jsonl.gz")));
 });
 
+test("acronyms: an entry without a non-empty string expansion fails the check and is skipped by the loader; nothing throws", () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), "acr-")));
+  for (const e of [{ expansion: 7 }, { expansion: "" }, { expansion: "  " }, {}, null, "consumer price index", [], { expansion: ["x"] }])
+    assert.equal(acronymEntryOk(e), false, JSON.stringify(e));
+  assert.equal(acronymEntryOk({ expansion: "consumer price index", n: 3 }), true);
+  const bad = join(d, "acronyms.json");
+  writeFileSync(bad, JSON.stringify({ xyz: { expansion: 7 } }));
+  const badGz = join(d, "acronyms.json.gz");
+  writeFileSync(badGz, gzipSync(Buffer.from(JSON.stringify({ zzq: { expansion: "zeta quotient" }, xyz: { expansion: 7 } }))));
+  for (const p of [bad, badGz]) assert.match(artifactProblem("STATCAN_ACRONYMS", p) ?? "", /^malformed entries \(no string expansion\): xyz$/, p);
+  const env: NodeJS.ProcessEnv = { STATCAN_ACRONYMS: bad };
+  const logs: string[] = [];
+  checkSearchArtifacts(env, (m) => logs.push(m));
+  assert.equal(env.STATCAN_ACRONYMS, undefined, "the bad file leaves the env: hand acronyms only");
+  assert.match(logs.join("\n"), /acronyms at .* malformed entries \(no string expansion\): xyz; falling back/);
+  // A loader that is pointed at the file anyway (no start check) keeps the good entries and skips the bad one.
+  withEnv(() => {
+    for (const p of [bad, badGz]) {
+      process.env.STATCAN_ACRONYMS = p;
+      resetAutoAcronyms();
+      assert.doesNotThrow(() => autoAcronyms());
+      assert.equal(autoAcronyms().has("xyz"), false, p);
+      assert.equal(acronym("xyz"), undefined);
+      assert.doesNotThrow(() => acronymTopic("xyz rate in ontario", "rate"));
+      assert.doesNotThrow(() => sideTokens("xyz rate"));
+      assert.deepEqual(queryAcronyms("xyz rate"), []);
+    }
+    assert.equal(acronym("zzq"), "zeta quotient", "good entries in the same file still load");
+  });
+  resetAutoAcronyms();
+});
+
 test("bundled data/ref: the four search files come from one generation, pass the check and load", { skip: !existsSync(new URL("../../data/ref/search-cards.jsonl.gz", import.meta.url)) }, () => {
   const ref = fileURLToPath(new URL("../../data/ref/", import.meta.url));
   // The Dockerfile env points at these files, so the image needs no /search mount.
   const docker = readFileSync(new URL("../../Dockerfile", import.meta.url), "utf8");
+  // Git keeps the cards and coord index gzipped; the Dockerfile's ref stage gunzips them and the env names the plain files.
+  const gunzipped = docker.match(/^RUN gunzip (.+)$/m)?.[1].split(/\s+/).map((p) => p.replace(/^\/ref\//, "")) ?? [];
+  assert.deepEqual(gunzipped, ["search-cards.jsonl.gz", "search-coords.tsv.gz"]);
   const env: NodeJS.ProcessEnv = {};
   for (const k of ["STATCAN_ENRICH", "STATCAN_MEMBER_INDEX", "STATCAN_ACRONYMS", "STATCAN_VECTOR_INDEX"]) {
     const m = docker.match(new RegExp(`${k}=/app/data/ref/(\\S+)`));
     assert.ok(m, `Dockerfile sets ${k} to a data/ref file`);
-    env[k] = join(ref, m[1]);
+    assert.ok(!m[1].endsWith(".gz"), `${k}: the image holds the plain file`);
+    env[k] = join(ref, gunzipped.includes(m[1] + ".gz") ? m[1] + ".gz" : m[1]);
+    assert.ok(existsSync(env[k]!), env[k]);
   }
   const logs: string[] = [];
   const st = checkSearchArtifacts(env, (m) => logs.push(m));

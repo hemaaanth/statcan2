@@ -12,8 +12,8 @@
  *      first file's) is kept; a file from another gen_* is dropped like a bad file. Files outside gen_* directories
  *      (a hand-made dev setup, or the bundled data/ref) are kept, with a warning when they mix directories.
  *   3. Check: a path must be a readable, non-empty regular file (a .gz must gunzip completely, CRC included) whose
- *      head parses (a JSONL card row with a pid and list
- *      fields that are lists of strings, a JSON object, a coord index row with integer ids and a label, a vector
+ *      head parses (a JSONL card row with a pid and list fields that are lists of strings; a JSON object whose entries
+ *      all have a non-empty string expansion; a coord index row with integer ids and a label; a vector
  *      header). A bad path is dropped from the env with a warning, so the engine falls back:
  *        no cards       -> raw catalog titles only, no card builder
  *        no coord index -> members are read from the table metadata
@@ -51,6 +51,12 @@ const OTHER_GEN = "from another generation";
 
 /** Card list fields (enrich.ts CARD_LIST_FIELDS): when present they must be lists of strings. */
 const CARD_LISTS = ["aliases", "not_for", "unit_families", "geo_levels"];
+
+/** An acronyms.json entry is usable when its `expansion` is a non-empty string. intent.ts loads only these entries. */
+export function acronymEntryOk(e: unknown): e is { expansion: string } {
+  const x = (e as { expansion?: unknown } | null | undefined)?.expansion;
+  return typeof x === "string" && x.trim().length > 0;
+}
 
 /** First `n` bytes of a file. */
 function head(path: string, n: number): Buffer {
@@ -93,7 +99,9 @@ export function artifactProblem(env: string, path: string): string | undefined {
     if (env === "STATCAN_ACRONYMS") {
       if (size > 4 << 20) return undefined; // too big to parse here; the loader catches a bad file
       const o = JSON.parse(text);
-      return o && typeof o === "object" && !Array.isArray(o) ? undefined : "not a JSON object";
+      if (!o || typeof o !== "object" || Array.isArray(o)) return "not a JSON object";
+      const bad = Object.keys(o).filter((k) => !acronymEntryOk(o[k]));
+      return bad.length ? `malformed entries (no string expansion): ${bad.slice(0, 3).join(", ")}${bad.length > 3 ? ", ..." : ""}` : undefined;
     }
     const first = text.split("\n").find((l) => l.trim());
     if (!first) return "no rows";
