@@ -4,7 +4,7 @@
  * answers a different question; the engine then tries one more candidate, and offers verified alternatives otherwise.
  */
 import type { CubeInfo, ViewResult } from "../spec.ts";
-import { EXPLICIT_DOLLARS, TIME_ASK, withoutPriceIdiom, type Intent } from "./intent.ts";
+import { livingCostInDollars, TIME_ASK, withoutPriceIdiom, type Intent } from "./intent.ts";
 import { CHANGE, distinctSides, isGeo } from "./members.ts";
 import { tokens } from "./text.ts";
 import type { Freshness } from "./validate.ts";
@@ -80,8 +80,8 @@ export function verifyView(view: ViewResult, cube: CubeInfo, intent: Intent, q: 
   // needs the user's own words; the model's inferred statistic alone only gives a soft warning.
   if (level) {
     const countAsk = COUNT_ASK.test(lq) || /\bcount\b/.test(stat);
-    // An explicit qualifier ("$", "dollars", "CAD") is the same check intent and askedFamily use.
-    const dollars = (s: string) => (DOLLAR_ASK.test(s) || EXPLICIT_DOLLARS.test(s)) && !NOT_DOLLARS.test(s);
+    // A living-cost phrase with "$", "dollars" or "CAD" is the same check intent and askedFamily use.
+    const dollars = (s: string) => (DOLLAR_ASK.test(s) || livingCostInDollars(s)) && !NOT_DOLLARS.test(s);
     const rate = (s: string) => RATE_ASK.test(s);
     // A time-spent or duration ask needs a time unit. Counts, persons and dollars are a different measure; a share of
     // time is accepted only when the user asked for a share.

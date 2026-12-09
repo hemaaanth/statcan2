@@ -5,7 +5,7 @@
  * Strict guard: only shown ids and shown coordinates are accepted; anything else is dropped and recorded.
  */
 import type { TableDoc } from "./backend.ts";
-import { EXPLICIT_DOLLARS, SYN, TIME_ASK, withoutPriceIdiom, type Intent } from "./intent.ts";
+import { livingCostInDollars, SYN, TIME_ASK, withoutPriceIdiom, type Intent } from "./intent.ts";
 import { chatJson, DEFAULT_MODEL, hasOpenAi, llmErrorCode, MODELS, type LlmUsage } from "./openai.ts";
 import { docHasPlace, freshness, tokensOf } from "./hybrid.ts";
 import { fold, tokens } from "./text.ts";
@@ -193,8 +193,8 @@ export function askedFamily(q0: string, intent: Intent): string | null {
   const t = `${q} ${intent.requested_statistic ?? ""}`.toLowerCase();
   if (/\bindex\b|\bcpi\b/.test(t)) return "index";
   if (TIME_ASK.test(q) && /\b(time|hours?|minutes?|how long|duration)\b/.test(t)) return "time";
-  if (EXPLICIT_DOLLARS.test(q)) return "currency"; // "$", "dollars", "CAD": the same check that keeps the idiom in dollars
   if (/\b(rate|percent(age)?|share|proportion)\b|%/.test(q.toLowerCase())) return null; // rate vs percent families are mixed
+  if (livingCostInDollars(q)) return "currency"; // "living expenses in CAD": the same check that keeps the idiom in dollars
   if (/\$|\b(dollars?|wages?|salar\w*|earnings?|income|prices?|costs?|rent|spending|expenditures?|revenue|debt)\b/.test(q.toLowerCase())) return "currency";
   return null;
 }

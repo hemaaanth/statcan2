@@ -102,6 +102,9 @@ export const PRICE_LEVEL_IDIOM = /\b(?:costs? of living|cost-of-living|living (?
 export const PRICE_LEVEL_TOPIC = "consumer price index";
 /** An explicit dollar qualifier: the query asks for a currency amount, so the price-level idiom keeps its own words. */
 export const EXPLICIT_DOLLARS = /\$|\bdollars?\b|\bcad\b/i;
+/** A living-cost phrase with an explicit dollar qualifier ("living expenses in CAD"): a currency ask. Scoped to the idiom,
+ * because a bare "CAD" or "$" elsewhere is not a unit ask ("CAD population" is an acronym; "share over $100,000" is a share). */
+export const livingCostInDollars = (q: string) => new RegExp(PRICE_LEVEL_IDIOM.source, "i").test(q) && EXPLICIT_DOLLARS.test(q);
 export const priceLevelIdiom = (q: string) => new RegExp(PRICE_LEVEL_IDIOM.source, "i").test(q) && !EXPLICIT_DOLLARS.test(q);
 /** The query with each price-level idiom replaced by the official measure name (dollar and price word checks use this). */
 export const withoutPriceIdiom = (q: string) => (priceLevelIdiom(q) ? q.replace(PRICE_LEVEL_IDIOM, PRICE_LEVEL_TOPIC) : q);

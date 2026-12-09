@@ -1095,4 +1095,14 @@ test("an explicit dollar qualifier keeps a cost-of-living query in dollars (no C
     const iss = verifyView(view([{ name: "All-items", unit: "2002=100", fam: "index" }]), c, i, q, fresh);
     assert.ok(iss.some((x) => x.check === "unit" && x.hard), `${q}: a CPI index chart does not answer a dollars ask: ${JSON.stringify(iss)}`);
   }
+  // The override is scoped to living-cost phrases: a bare "CAD" (an acronym) or a dollar threshold in a share is not a dollars ask.
+  const pop = cube("17100005", "Population estimates on July 1, by age and gender", [geo()], { unit_families: ["count"] });
+  for (const q of ["CAD population", "cad population"]) {
+    const i = heuristicIntent(q, gaz0);
+    assert.notEqual(askedFamily(q, i), "currency", q);
+    const iss = verifyView(view([{ name: "Persons", unit: "Persons", fam: "count" }]), pop, i, q, fresh);
+    assert.deepEqual(iss.filter((x) => x.check === "unit"), [], `${q}: a Persons count chart is accepted: ${JSON.stringify(iss)}`);
+  }
+  const share = "share of households earning over $100,000";
+  assert.equal(askedFamily(share, heuristicIntent(share, gaz0)), null, "a share with a dollar threshold is a rate/share ask, not currency");
 });
