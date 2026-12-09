@@ -1087,8 +1087,12 @@ test("an explicit dollar qualifier keeps a cost-of-living query in dollars (no C
     assert.doesNotMatch(i.topic, /consumer price index/, q);
     assert.equal(askedFamily(q, i), "currency", q);
   }
-  const q = "living expenses in dollars";
   const c = cube("18100004", "Consumer Price Index, monthly", [geo(), dim(2, "Products and product groups", "category", [member("All-items")])], { unit_families: ["index"] });
-  const iss = verifyView(view([{ name: "All-items", unit: "2002=100", fam: "index" }]), c, heuristicIntent(q, gaz0), q, fresh);
-  assert.ok(iss.some((x) => x.check === "unit" && x.hard), `a CPI index chart does not answer a dollars ask: ${JSON.stringify(iss)}`);
+  // Every explicit qualifier ("dollars", "CAD", "$") gives the same answer in askedFamily and in the verifier.
+  for (const q of ["living expenses in dollars", "living expenses in CAD", "living expenses in $"]) {
+    const i = heuristicIntent(q, gaz0);
+    assert.equal(askedFamily(q, i), "currency", q);
+    const iss = verifyView(view([{ name: "All-items", unit: "2002=100", fam: "index" }]), c, i, q, fresh);
+    assert.ok(iss.some((x) => x.check === "unit" && x.hard), `${q}: a CPI index chart does not answer a dollars ask: ${JSON.stringify(iss)}`);
+  }
 });
