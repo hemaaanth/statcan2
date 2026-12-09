@@ -7,7 +7,8 @@ import type { TimePreset, Transform } from "../spec.ts";
 import { chatJson, hasOpenAi, llmErrorCode, MODELS, type LlmUsage } from "./openai.ts";
 import { FOREIGN, FOREIGN_OK, FOREIGN_SHORT, PROVINCES, type Gazetteer } from "./places.ts";
 import { fold, tokens, words, STOP } from "./text.ts";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { readTextMaybeGz } from "./gz.ts";
 import { dirname, join } from "node:path";
 
 export type GeoScope = "national" | "places" | "by_province" | "by_cma";
@@ -67,7 +68,7 @@ export function autoAcronyms(): Map<string, string> {
   if (process.env.STATCAN_AUTO_ACRONYMS === "0") return autoAcr;
   const p = process.env.STATCAN_ACRONYMS || (process.env.STATCAN_ENRICH ? join(dirname(process.env.STATCAN_ENRICH), "acronyms.json") : "");
   try {
-    if (p && existsSync(p)) for (const [k, v] of Object.entries(JSON.parse(readFileSync(p, "utf8")) as Record<string, { expansion: string }>)) autoAcr.set(k, v.expansion);
+    if (p && existsSync(p)) for (const [k, v] of Object.entries(JSON.parse(readTextMaybeGz(p)) as Record<string, { expansion: string }>)) autoAcr.set(k, v.expansion);
   } catch { /* no index: hand entries only */ }
   return autoAcr;
 }

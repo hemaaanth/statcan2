@@ -29,12 +29,14 @@ ENV NODE_ENV=production HOST=:: PORT=3000 \
     STATCAN_EMBEDDINGS=/app/data/ref/table-embeddings.parquet \
     STATCAN_EMBED_MODEL_DIR=/app/models/bge-small-en-v1.5 \
     STATCAN_EMBED_THREADS=2
-# Search v2 build (tools/search_build/update.py --live DIR): mount DIR read-only at /search. live/current is a relative
-# symlink that update.py swaps atomically; the server opens the generation it finds at start.
-ENV STATCAN_ENRICH=/search/current/enriched_tables.jsonl \
-    STATCAN_MEMBER_INDEX=/search/current/coord_index.tsv \
-    STATCAN_ACRONYMS=/search/current/acronyms.json \
-    STATCAN_VECTOR_INDEX=/search/current/table-vectors-enriched-bge-small.f16
+# Search v2 build: one generation of tools/search_build/update.py is bundled in data/ref (cards and coord index gzipped),
+# so the image needs no extra mount. To serve a newer generation, override these four env vars (for example with a
+# read-only mount of the update.py --live DIR at /search and /search/current/... paths; live/current is a relative
+# symlink that update.py swaps atomically, and the server opens the generation it finds at start).
+ENV STATCAN_ENRICH=/app/data/ref/search-cards.jsonl.gz \
+    STATCAN_MEMBER_INDEX=/app/data/ref/search-coords.tsv.gz \
+    STATCAN_ACRONYMS=/app/data/ref/search-acronyms.json \
+    STATCAN_VECTOR_INDEX=/app/data/ref/table-vectors-bge-small.f16
 EXPOSE 3000
 USER node
 CMD ["node", "src/index.ts"]

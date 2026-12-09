@@ -13,7 +13,7 @@ import { warmSearch } from "./search/catalog.ts";
 import { checkSearchArtifacts } from "./search/artifacts.ts";
 
 const { db, captureDir } = await openFromEnv();
-// Log the mounted search build (/search) once; a missing file falls back instead of failing the first search.
+// Log the search build (bundled in /app/data/ref, or the env override) once; a bad file falls back instead of failing a search.
 if (!useLegacyPlanner()) checkSearchArtifacts();
 // Load the search catalog and the query embedder now, so the first search does not pay for them.
 if (!useLegacyPlanner()) warmSearch(searchBackend(db));

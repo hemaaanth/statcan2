@@ -2,18 +2,19 @@
 // and completeness gate, and search v2's independence from concepts.csv. Synthetic files in a temp dir; no build mount.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { artifactProblem, checkSearchArtifacts } from "../src/search/artifacts.ts";
 import { coordRowOk } from "../src/search/artifacts.ts";
 import { CardBuilder, getCardBuilder } from "../src/search/card.ts";
 import { cleanCard, enrichDocs, loadCards } from "../src/search/enrich.ts";
 import type { TableDoc } from "../src/search/backend.ts";
 import { getMemberIndex } from "../src/search/memindex.ts";
-import { encodeVectorIndex } from "../src/search/vectors.ts";
+import { encodeVectorIndex, VectorIndex } from "../src/search/vectors.ts";
 
 const VEC = "table-vectors-enriched-bge-small.f16";
 const coordRow = (pid: string, mem = 1) => [pid, "2", String(mem), `Member ${mem}`, `Member ${mem}`, "Product", "0", "0", "0"].join("\t");
@@ -186,6 +187,117 @@ test("coord rows: dim_id and member_id must be integers and the label non-empty"
   const d = realpathSync(mkdtempSync(join(tmpdir(), "coord-")));
   writeFileSync(join(d, "c.tsv"), row("2", "x", "Canada").join("\t") + "\n");
   assert.equal(artifactProblem("STATCAN_MEMBER_INDEX", join(d, "c.tsv")), "first row is not a coord index row");
+});
+
+// ---------------------------------------------------------------- gzip search files and the bundled data/ref build
+
+/** Run `fn` with console.warn captured and process.env restored afterwards. */
+function withEnv(fn: (warned: string[]) => void) {
+  const saved = { ...process.env };
+  const warn = console.warn;
+  const warned: string[] = [];
+  console.warn = (x: string) => warned.push(x);
+  try { fn(warned); } finally {
+    console.warn = warn;
+    for (const k of Object.keys(process.env)) if (!(k in saved)) delete process.env[k];
+    Object.assign(process.env, saved);
+  }
+}
+
+test("gzip: .gz cards, coord index, acronyms and vectors pass the check and load like the plain files", () => {
+  const live = realpathSync(mkdtempSync(join(tmpdir(), "gz-")));
+  const g = join(live, "gen_a");
+  writeGen(g, ["10100001", "10100002"]);
+  writeFileSync(join(g, "coord_index.tsv"), [coordRow("10100001", 1), coordRow("10100001", 2), coordRow("10100002", 5)].join("\n") + "\n");
+  const gz = (name: string) => { writeFileSync(join(g, name + ".gz"), gzipSync(readFileSync(join(g, name)), { level: 9 })); return join(g, name + ".gz"); };
+  const cards = gz("enriched_tables.jsonl"), coords = gz("coord_index.tsv"), acr = gz("acronyms.json"), vec = gz(VEC);
+  for (const [k, p] of [["STATCAN_ENRICH", cards], ["STATCAN_MEMBER_INDEX", coords], ["STATCAN_ACRONYMS", acr], ["STATCAN_VECTOR_INDEX", vec]])
+    assert.equal(artifactProblem(k, p), undefined, `${k} ${p}`);
+  const env: NodeJS.ProcessEnv = { STATCAN_ENRICH: cards, STATCAN_MEMBER_INDEX: coords, STATCAN_ACRONYMS: acr, STATCAN_VECTOR_INDEX: vec };
+  const logs: string[] = [];
+  const st = checkSearchArtifacts(env, (m) => logs.push(m));
+  assert.ok(st.every((a) => !a.missing), JSON.stringify(st));
+  assert.match(logs[0], /^search build gen_a: cards \S+ MB gz, coord index \S+ MB gz, acronyms \S+ MB gz, vectors \S+ MB gz \(\S+ MB\) from /);
+  assert.equal(logs.length, 1, logs.join("\n"));
+  assert.deepEqual(loadCards(cards), loadCards(join(g, "enriched_tables.jsonl")));
+  assert.equal(VectorIndex.load(vec)!.header.count, 2);
+  const plain = new CardBuilder(join(g, "enriched_tables.jsonl"), join(g, "coord_index.tsv"));
+  const zipped = new CardBuilder(cards, coords);
+  try {
+    assert.equal(zipped.coords("10100001").length, 2);
+    for (const pid of ["10100001", "10100002"]) assert.deepEqual(zipped.coords(pid), plain.coords(pid), pid);
+  } finally { plain.close(); zipped.close(); }
+  withEnv(() => {
+    process.env.STATCAN_MEMBER_INDEX = coords;
+    assert.ok(getMemberIndex([]), "the member index loads from a .gz coord index");
+  });
+});
+
+test("gzip: a truncated, corrupt or fake .gz is dropped by the check and every loader falls back; nothing throws", () => {
+  const d = realpathSync(mkdtempSync(join(tmpdir(), "badgz-")));
+  const good = gzipSync(Buffer.from([JSON.stringify({ pid: "10100001" }), JSON.stringify({ pid: "10100002" })].join("\n") + "\n"));
+  const coords = gzipSync(Buffer.from(coordRow("10100001") + "\n"));
+  writeFileSync(join(d, "cards.jsonl.gz"), good.subarray(0, good.length - 6)); // truncated: no CRC and length trailer
+  const flipped = Buffer.from(coords); flipped[flipped.length - 6] ^= 0xff; // CRC mismatch
+  writeFileSync(join(d, "coords.tsv.gz"), flipped);
+  writeFileSync(join(d, "acronyms.json.gz"), "{\"cpi\": {}}"); // a .gz name without gzip content
+  writeFileSync(join(d, "vectors.f16.gz"), Buffer.from([0x1f, 0x8b, 8, 0, 0, 0]));
+  writeFileSync(join(d, "empty.tsv.gz"), gzipSync(Buffer.alloc(0)));
+  assert.equal(artifactProblem("STATCAN_ENRICH", join(d, "cards.jsonl.gz")), "not a valid gzip file");
+  assert.equal(artifactProblem("STATCAN_MEMBER_INDEX", join(d, "coords.tsv.gz")), "not a valid gzip file");
+  assert.equal(artifactProblem("STATCAN_ACRONYMS", join(d, "acronyms.json.gz")), "not a valid gzip file");
+  assert.equal(artifactProblem("STATCAN_VECTOR_INDEX", join(d, "vectors.f16.gz")), "not a valid gzip file");
+  assert.equal(artifactProblem("STATCAN_MEMBER_INDEX", join(d, "empty.tsv.gz")), "empty");
+  const env: NodeJS.ProcessEnv = { STATCAN_ENRICH: join(d, "cards.jsonl.gz"), STATCAN_MEMBER_INDEX: join(d, "coords.tsv.gz"),
+    STATCAN_ACRONYMS: join(d, "acronyms.json.gz"), STATCAN_VECTOR_INDEX: join(d, "vectors.f16.gz") };
+  const logs: string[] = [];
+  assert.doesNotThrow(() => checkSearchArtifacts(env, (m) => logs.push(m)));
+  assert.deepEqual(Object.keys(env), [], "every corrupt file leaves the env, so the engine falls back");
+  assert.equal(logs.filter((l) => /: not a valid gzip file; falling back/.test(l)).length, 4, logs.join("\n"));
+  // The loaders themselves catch a corrupt .gz too (a file that goes bad after the start check).
+  const cl: string[] = [];
+  assert.equal(loadCards(join(d, "cards.jsonl.gz"), (m) => cl.push(m)).size, 0);
+  assert.match(cl[0], /not readable \(\w+\); using raw catalog titles/);
+  withEnv((warned) => {
+    process.env.STATCAN_MEMBER_INDEX = join(d, "coords.tsv.gz");
+    assert.equal(getMemberIndex([]), undefined, "a corrupt .gz coord index: members come from the table metadata");
+    assert.match(warned[0], /coord index .* not loaded \(\w+\); falling back/);
+  });
+  // These throw to their callers, which catch: catalog.loadVectors (bundled vectors) and getCardBuilder (no card builder).
+  assert.throws(() => VectorIndex.load(join(d, "vectors.f16.gz")));
+  assert.throws(() => new CardBuilder(join(d, "cards.jsonl.gz")));
+});
+
+test("bundled data/ref: the four search files come from one generation, pass the check and load", { skip: !existsSync(new URL("../../data/ref/search-cards.jsonl.gz", import.meta.url)) }, () => {
+  const ref = fileURLToPath(new URL("../../data/ref/", import.meta.url));
+  // The Dockerfile env points at these files, so the image needs no /search mount.
+  const docker = readFileSync(new URL("../../Dockerfile", import.meta.url), "utf8");
+  const env: NodeJS.ProcessEnv = {};
+  for (const k of ["STATCAN_ENRICH", "STATCAN_MEMBER_INDEX", "STATCAN_ACRONYMS", "STATCAN_VECTOR_INDEX"]) {
+    const m = docker.match(new RegExp(`${k}=/app/data/ref/(\\S+)`));
+    assert.ok(m, `Dockerfile sets ${k} to a data/ref file`);
+    env[k] = join(ref, m[1]);
+  }
+  const logs: string[] = [];
+  const st = checkSearchArtifacts(env, (m) => logs.push(m));
+  assert.ok(st.filter((a) => a.path).every((a) => !a.missing), JSON.stringify(st));
+  assert.match(logs[0], /^search build ref: cards \S+ MB gz, coord index \S+ MB gz, acronyms \S+ MB, vectors \S+ MB \(\S+ MB\) from \S+\/data\/ref$/);
+  assert.equal(logs.length, 1, logs.join("\n"));
+  const cards = loadCards(env.STATCAN_ENRICH!);
+  const vec = VectorIndex.load(env.STATCAN_VECTOR_INDEX!)!;
+  assert.ok(cards.size > 8000, `cards ${cards.size}`);
+  assert.equal(vec.header.dim, 384);
+  assert.deepEqual(vec.header.pids.filter((p) => !cards.has(p)), [], "every vector pid has a card (one generation)");
+  assert.ok(Object.keys(JSON.parse(readFileSync(env.STATCAN_ACRONYMS!, "utf8"))).length > 100);
+  const cb = new CardBuilder(env.STATCAN_ENRICH!, env.STATCAN_MEMBER_INDEX!);
+  try {
+    const withCoords = vec.header.pids.filter((p) => cb.coords(p).length).length;
+    assert.ok(withCoords / vec.header.count > 0.95, `coords for ${withCoords} of ${vec.header.count} tables`);
+  } finally { cb.close(); }
+  withEnv(() => {
+    process.env.STATCAN_MEMBER_INDEX = env.STATCAN_MEMBER_INDEX;
+    assert.ok(getMemberIndex([]), "the member index loads from the bundled coord index");
+  });
 });
 
 // ---------------------------------------------------------------- update.py: lock and completeness gate

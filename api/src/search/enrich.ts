@@ -3,7 +3,7 @@
  * Adds LLM aliases (BM25 field + coverage tokens), a scope tier (authority prior) and a card text (shown to rerankers).
  * Also the tier prior: narrow-scope tables lose to headline tables unless the query names the scope.
  */
-import { readFileSync } from "node:fs";
+import { readTextMaybeGz } from "./gz.ts";
 import type { TableDoc } from "./backend.ts";
 import { fold } from "./text.ts";
 
@@ -51,8 +51,8 @@ export function enrichPath(): string | undefined { return process.env.STATCAN_EN
 export function loadCards(path: string, log: (m: string) => void = console.warn): Map<string, Card> {
   const map = new Map<string, Card>();
   let text: string;
-  try { text = readFileSync(path, "utf8"); } catch (e) {
-    log(`warning: search cards at ${path} not readable (${(e as NodeJS.ErrnoException).code ?? "error"}); using raw catalog titles`);
+  try { text = readTextMaybeGz(path); } catch (e) {
+    log(`warning: search cards at ${path} not readable (${(e as NodeJS.ErrnoException).code ?? (e as Error).name}); using raw catalog titles`);
     return map;
   }
   let bad = 0;

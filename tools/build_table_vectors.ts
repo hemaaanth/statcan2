@@ -1,5 +1,7 @@
 /**
  * Build data/ref/table-vectors-bge-small.f16: one bge-small-en-v1.5 (int8 ONNX) vector per queryable table.
+ * Note: the bundled data/ref file is now the enriched vectors of one update.py generation (see api/README.md), so pass
+ * --out elsewhere unless you mean to replace it; the default --out overwrites it with base-text vectors.
  *
  * Usage (from repo root):
  *   STATCAN_EMBED_MODEL_DIR=/path/to/bge-small-en-v1.5 node tools/build_table_vectors.ts --tables <dir-of-tables-json> [--out data/ref/table-vectors-bge-small.f16]

@@ -40,16 +40,20 @@ The repo-root `Dockerfile` builds the server (the API reads `api/` and `data/ref
 /data/codesets/{codeSets.json,codeSets.json.sha256}
 ```
 
-Mount the search v2 build (`tools/search_build/update.py --live DIR`) read-only at `/search` as its own volume, separate from `/data`. The image sets `STATCAN_ENRICH`, `STATCAN_MEMBER_INDEX`, `STATCAN_ACRONYMS` and `STATCAN_VECTOR_INDEX` to `/search/current/...`. `current` is a relative symlink to one `gen_*` directory. `update.py` holds an exclusive lock on `<live>/.update.lock` for the whole run, so a second update exits non-zero without starting. Before the swap, a completeness gate checks every file of the new generation (regular, non-empty, parsable, vector count, coord coverage, no retired tables). If the gate fails, the new generation is removed, `current` is untouched and the script exits non-zero. At start the server resolves `current` once with realpath and pins every search file to that one generation, so a later swap never mixes files; restart the container after an update. The server reads four files from a generation, about 135 MB:
+The search v2 index is bundled in the repo, so Coolify deploys straight from GitHub with no extra volume mount and no file upload. The only mount is `/data` above. Search uses the optional `CEREBRAS_API_KEY` or the existing `OPENAI_API_KEY` for the model steps. The bundled files are one generation of `tools/search_build/update.py` (`gen_u2e_20261208T191944`), in `data/ref/`:
 
-| File | Size (gen_u2e_20261208) |
-|---|---|
-| `coord_index.tsv` | 100.4 MB, parsed once at start for the member index; the card builder also reads per-table byte ranges from disk |
-| `enriched_tables.jsonl` | 27.4 MB, loaded at start |
-| `table-vectors-enriched-bge-small.f16` | 6.4 MB, loaded at start |
-| `acronyms.json` | 0.3 MB, loaded at start |
+| File | Size in git | Source file in the generation |
+|---|---|---|
+| `search-coords.tsv.gz` | 6.2 MB (100.4 MB gunzipped) | `coord_index.tsv`: parsed once at start for the member index; the card builder keeps the gunzipped bytes in memory and reads per-table ranges |
+| `search-cards.jsonl.gz` | 2.6 MB (27.4 MB gunzipped) | `enriched_tables.jsonl`: loaded at start |
+| `table-vectors-bge-small.f16` | 6.4 MB | `table-vectors-enriched-bge-small.f16`: loaded at start |
+| `search-acronyms.json` | 0.3 MB | `acronyms.json`: loaded at start |
 
-`cards_base.jsonl` and `aliases.jsonl` (17.7 MB) are build inputs; the server never reads them. A whole generation is 146 MB. On Coolify, add a read-only directory mount from the host's live DIR to `/search`. At start the server logs one `search build gen_…` line with the file sizes. A missing, empty, non-regular or malformed file logs a warning and falls back (raw titles, no coord index, hand acronyms only, or the bundled `data/ref` vectors); it does not stop the server. Search answers are weaker until the mount is fixed.
+The image sets `STATCAN_ENRICH`, `STATCAN_MEMBER_INDEX`, `STATCAN_ACRONYMS` and `STATCAN_VECTOR_INDEX` to these files under `/app/data/ref/`. Every search loader reads a plain file or a `.gz` file (by the `.gz` name or the gzip magic bytes). To refresh the bundle, run `update.py`, then from the new `gen_*` directory: `gzip -9 -n -c enriched_tables.jsonl > data/ref/search-cards.jsonl.gz`, `gzip -9 -n -c coord_index.tsv > data/ref/search-coords.tsv.gz`, and copy `acronyms.json` to `data/ref/search-acronyms.json` and `table-vectors-enriched-bge-small.f16` to `data/ref/table-vectors-bge-small.f16`. Always replace all four together, from one generation.
+
+Optional override: to serve a newer generation without a rebuild, mount the `update.py --live DIR` read-only (for example at `/search`) and set the four env vars to `/search/current/enriched_tables.jsonl`, `coord_index.tsv`, `acronyms.json` and `table-vectors-enriched-bge-small.f16`. Override all four; a mix of the bundle and a mount logs a warning. `current` is a relative symlink to one `gen_*` directory. `update.py` holds an exclusive lock on `<live>/.update.lock` for the whole run, so a second update exits non-zero without starting. Before the swap, a completeness gate checks every file of the new generation (regular, non-empty, parsable, vector count, coord coverage, no retired tables). If the gate fails, the new generation is removed, `current` is untouched and the script exits non-zero. At start the server resolves `current` once with realpath and pins every search file to that one generation, so a later swap never mixes files; restart the container after an update.
+
+At start the server logs one `search build …: cards …, coord index …, acronyms …, vectors … from <dir>` line with the on-disk file sizes. A `.gz` file must gunzip completely (CRC included). A missing, empty, non-regular, corrupt or malformed file logs a warning and falls back (raw titles, no coord index, hand acronyms only, or the bundled `data/ref` vectors); it does not stop the server or break a page.
 
 `tmp` must be writable by the `node` user (uid 1000). Leave `STATCAN_UUID` unset. Set `TYPESAFE_API_KEY` and `OPENAI_API_KEY` for the planner. The Docker image includes the identity index at `/app/data/ref/table-embeddings.parquet` and sets `STATCAN_EMBEDDINGS` to it. Rebuild that file when the Normalized catalogue changes. statcan2.ca runs this image on Coolify behind a Cloudflare Tunnel. Pushing to `main` does not auto-deploy; start a deployment through Coolify after pushing, then verify the public API and site.
 

@@ -3,7 +3,8 @@
  * File layout (little-endian): "SCV1" | u32 header length | header JSON | padding to 4 bytes | float16[count * dim].
  * Header: { model, revision, dim, count, pids[], built_at, source_build_id, text }.
  */
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
+import { readMaybeGz } from "./gz.ts";
 
 export interface VectorHeader {
   model: string; revision: string; dim: number; count: number; pids: string[];
@@ -78,7 +79,7 @@ export class VectorIndex {
 
   static load(path: string): VectorIndex | undefined {
     if (!existsSync(path)) return undefined;
-    return VectorIndex.decode(readFileSync(path));
+    return VectorIndex.decode(readMaybeGz(path));
   }
 
   /** Cosine top-k (rows are normalized at build time). Optionally restricted to an allowed PID set. */
