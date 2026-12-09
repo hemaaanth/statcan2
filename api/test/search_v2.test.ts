@@ -12,7 +12,7 @@ import type { ViewOutcome } from "../src/view.ts";
 import { Bm25 } from "../src/search/bm25.ts";
 import { Embedder } from "../src/search/embed.ts";
 import { encodeVectorIndex, VectorIndex } from "../src/search/vectors.ts";
-import { bindFallbackModel, guardBind, guardPick, pickAndBind, rerankPick } from "../src/search/picker.ts";
+import { askedFamily, bindFallbackModel, guardBind, guardPick, pickAndBind, rerankPick, topicRelevant } from "../src/search/picker.ts";
 import { chatJson, LlmError, llmErrorCode, reasoningEffort } from "../src/search/openai.ts";
 import { categorySides, comparedSpan, declineRules, heuristicIntent, parseIndexBase, parseTime, parseTransform, readModelTime, acronymTopic, timeOnlySide } from "../src/search/intent.ts";
 import { Gazetteer } from "../src/search/places.ts";
@@ -1004,4 +1004,105 @@ test("env: a non-numeric STATCAN_MEMBERS_CALLS falls back to 2", () => {
   } finally {
     if (saved === undefined) delete process.env.STATCAN_MEMBERS_CALLS; else process.env.STATCAN_MEMBERS_CALLS = saved;
   }
+});
+
+// ---------------------------------------------------------------- live fixes: "cost of living" is the CPI; no off-topic lone answer
+
+test("\"cost of living\" asks for the CPI: broad, no statistic, never dollars; a place keeps it on the CPI", () => {
+  for (const q of ["cost of living", "Cost of Living", "living costs", "living expenses", "cost-of-living"]) {
+    const i = heuristicIntent(q, gaz0);
+    assert.match(i.topic, /consumer price index/, q);
+    assert.equal(i.requested_statistic, null, q);
+    assert.equal(i.is_broad, true, q);
+    assert.equal(askedFamily(q, i), "index", q);
+  }
+  const g = Gazetteer.fromTables(["18100004", "18100005", "18100006"].map((pid) =>
+    doc(cube(pid, "Consumer Price Index, monthly", [dim(1, "Geography", "geography", [member("Canada"), member("Ontario"), member("Toronto, Ontario")])]))));
+  const t = heuristicIntent("cost of living in toronto", g);
+  assert.deepEqual(t.places, ["Toronto"]);
+  assert.match(t.topic, /consumer price index/);
+  assert.equal(t.requested_statistic, null);
+  assert.equal(t.is_broad, false); // a place is never the broad headline
+  assert.equal(askedFamily("cost of living in toronto", t), "index");
+  // A plain dollar ask is unchanged.
+  assert.equal(askedFamily("average rent in toronto", heuristicIntent("average rent in toronto", g)), "currency");
+});
+
+test("verifier: a CPI chart for \"cost of living\" is not a dollars-asked failure", () => {
+  const c = cube("18100004", "Consumer Price Index, monthly", [geo(), dim(2, "Products and product groups", "category", [member("All-items")])], { unit_families: ["index"] });
+  for (const q of ["cost of living", "cost of living in ontario", "living costs"]) {
+    const iss = verifyView(view([{ name: "All-items", unit: "2002=100", fam: "index" }]), c, heuristicIntent(q, gaz0), q, fresh);
+    assert.deepEqual(iss.filter((x) => x.check === "unit"), [], `${q}: ${JSON.stringify(iss)}`);
+  }
+  const q = "how much does rent cost";
+  assert.ok(verifyView(view([{ name: "Rent", unit: "Number", fam: "count" }]), c, heuristicIntent(q, gaz0), q, fresh).some((x) => x.check === "unit" && x.hard));
+});
+
+test("topicRelevant: a table must share a content word with the query or its topic", () => {
+  const cpi = doc(cube("18100004", "Consumer Price Index, monthly", [geo()]));
+  const tuition = doc(cube("37100045", "Canadian and international tuition fees by level of study", [geo()]));
+  const i = heuristicIntent("cost of living", gaz0);
+  assert.equal(topicRelevant(cpi, "cost of living", i), true);
+  assert.equal(topicRelevant(tuition, "cost of living", i), false);
+  assert.equal(topicRelevant(undefined, "cost of living", i), false);
+  assert.equal(topicRelevant(tuition, "tuition fees", heuristicIntent("tuition fees", gaz0)), true);
+});
+
+test("engine: a lone verified alternative is shown only when it is top 3 and on topic; else need_more", async () => {
+  const run = async (lonePid: string, loneTitle: string, members: string[]) => {
+    nextId = 3000;
+    const milk = cube("32100113", "Milk production and utilization", [geo(), dim(2, "Dairy distribution", "measure", [member("Milk production, total", { roles: ["total"] })])]);
+    const lone = cube(lonePid, loneTitle, [geo(), dim(2, "Category", "category", members.map((m, k) => member(m, k ? {} : { roles: ["total"] })))]);
+    const b = memBackend([milk, lone], (pid) => (pid === milk.pid ? "2015-01-01" : "2026-06-01"));
+    const idOf = (user: string, title: string) => [...user.matchAll(/c(\d+): ([^\n]*)/g)].find((m) => m[2].includes(title))?.[1];
+    return withModel((body) => bindAnswer({ pid: `c${idOf(body.messages[1].content, "Milk production and utilization")}` }),
+      () => searchPlan(b, "dairy farm milk production"));
+  };
+  const off = await run("37100045", "Canadian and international tuition fees by level of study", ["Total, all levels", "Dairy farm milk production programs"]);
+  assert.equal(off.status, "need_more", JSON.stringify(off.steps.map((s) => `${s.question}: ${s.answer}`)));
+  assert.ok(off.steps.some((s) => s.question === "alternatives" && /not shown as the answer.*off topic/.test(s.answer)), JSON.stringify(off.steps));
+  assert.deepEqual(off.alternatives.map((a) => a.spec.layers[0].pid), ["37100045"]);
+  const on = await run("32100114", "Dairy farm milk production by province", ["Milk production, total", "Cream"]);
+  assert.equal(on.status, "ok", on.reason);
+  assert.equal(on.spec!.layers[0].pid, "32100114");
+});
+
+test("topicRelevant: acronym expansions and topic synonyms count (NHPI, jobs); off-topic tables still fail", () => {
+  const nhpi = doc(cube("18100205", "New housing price index, monthly", [geo()]));
+  const lfs = doc(cube("14100287", "Labour force characteristics by province, monthly, seasonally adjusted", [geo()]));
+  const tuition = doc(cube("37100045", "Canadian and international tuition fees by level of study", [geo()]));
+  // The phrases and hints carry the expansion; the query word itself is not in either title.
+  const n = { ...heuristicIntent("nhpi", gaz0), search_phrases: ["nhpi new housing price index"] };
+  assert.equal(topicRelevant(nhpi, "nhpi", n), true);
+  assert.equal(topicRelevant(tuition, "nhpi", n), false);
+  const j = { ...heuristicIntent("jobs", gaz0), search_phrases: ["jobs", "jobs employment labour force"], member_hints: ["employment labour force"] };
+  assert.equal(topicRelevant(lfs, "jobs", j), true);
+  assert.equal(topicRelevant(tuition, "jobs", j), false);
+  assert.equal(topicRelevant(tuition, "cost of living", heuristicIntent("cost of living", gaz0)), false);
+});
+
+test("an explicit dollar qualifier keeps a cost-of-living query in dollars (no CPI rewrite)", () => {
+  for (const q of ["living expenses in dollars", "cost of living in dollars", "cost of living $", "living costs, dollar amounts"]) {
+    const i = heuristicIntent(q, gaz0);
+    assert.doesNotMatch(i.topic, /consumer price index/, q);
+    assert.equal(askedFamily(q, i), "currency", q);
+  }
+  const c = cube("18100004", "Consumer Price Index, monthly", [geo(), dim(2, "Products and product groups", "category", [member("All-items")])], { unit_families: ["index"] });
+  // Every explicit qualifier ("dollars", "CAD", "$") gives the same answer in askedFamily and in the verifier.
+  for (const q of ["living expenses in dollars", "living expenses in CAD", "living expenses in $"]) {
+    const i = heuristicIntent(q, gaz0);
+    assert.equal(askedFamily(q, i), "currency", q);
+    const iss = verifyView(view([{ name: "All-items", unit: "2002=100", fam: "index" }]), c, i, q, fresh);
+    assert.ok(iss.some((x) => x.check === "unit" && x.hard), `${q}: a CPI index chart does not answer a dollars ask: ${JSON.stringify(iss)}`);
+  }
+  // The override is scoped to living-cost phrases: a bare "CAD" (an acronym) or a dollar threshold in a share is not a dollars ask.
+  const pop = cube("17100005", "Population estimates on July 1, by age and gender", [geo()], { unit_families: ["count"] });
+  for (const q of ["CAD population", "cad population"]) {
+    const i = heuristicIntent(q, gaz0);
+    assert.notEqual(askedFamily(q, i), "currency", q);
+    const iss = verifyView(view([{ name: "Persons", unit: "Persons", fam: "count" }]), pop, i, q, fresh);
+    assert.deepEqual(iss.filter((x) => x.check === "unit"), [], `${q}: a Persons count chart is accepted: ${JSON.stringify(iss)}`);
+  }
+  const share = "share of households earning over $100,000";
+  assert.equal(askedFamily(share, heuristicIntent(share, gaz0)), null, "a share with a dollar threshold is a rate/share ask, not currency");
 });

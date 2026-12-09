@@ -297,37 +297,140 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
   });
 }
 
-test("angle bar overflow: right fade and › only while angles are off-screen; › scrolls right; nothing when all fit", async (t) => {
+test("angle bar overflow: no native scrollbar; fade and ‹ / › only on an edge with angles off-screen; both scroll and are tabbable when shown; nothing when all fit", async (t) => {
   if (!browser) return t.skip(why);
   const bar = (page: Page) => page.evaluate(() => {
     const w = document.querySelector(".angles-wrap")!, n = w.querySelector(".angles")!;
     return { right: w.hasAttribute("data-more-right"), left: w.hasAttribute("data-more-left"), more: getComputedStyle(w.querySelector(".angles-more")!).display,
-      fadeR: getComputedStyle(w, "::after").opacity, fadeL: getComputedStyle(w, "::before").opacity, x: n.scrollLeft, end: n.scrollWidth - n.clientWidth };
+      prev: getComputedStyle(w.querySelector(".angles-prev")!).display, fadeR: getComputedStyle(w, "::after").opacity, fadeL: getComputedStyle(w, "::before").opacity,
+      x: n.scrollLeft, end: n.scrollWidth - n.clientWidth, scrollbar: getComputedStyle(n).scrollbarWidth, track: n.offsetHeight - n.clientHeight };
   });
   const phone = await open(ok, { viewport: { width: 390, height: 844 } });
   await phone.page.waitForTimeout(250);
   let b = await bar(phone.page);
   assert.ok(b.end > 0, "three angles overflow a phone");
-  assert.deepEqual([b.right, b.left, b.more, b.fadeR, b.fadeL], [true, false, "flex", "1", "0"]);
+  assert.equal(b.scrollbar, "none", "the native scrollbar is hidden");
+  assert.equal(b.track, 0, "no scrollbar track takes room under the row");
+  assert.deepEqual([b.right, b.left, b.more, b.prev, b.fadeR, b.fadeL], [true, false, "flex", "none", "1", "0"]);
   assert.ok(await noHScroll(phone.page), "the bar scrolls inside itself, never the page");
   await phone.page.click(".angles-more");
   await phone.page.waitForFunction(() => document.querySelector(".angles-wrap")!.hasAttribute("data-more-left"));
+  await phone.page.waitForTimeout(250); // the fade's opacity transition
   b = await bar(phone.page);
   assert.ok(b.x > 0, "› scrolled the row right");
+  assert.deepEqual([b.prev, b.fadeL], ["flex", "1"], "scrolled: the left fade and ‹ show");
   for (let i = 0; i < 5 && (await bar(phone.page)).right; i++) { await phone.page.click(".angles-more"); await phone.page.waitForTimeout(400); }
   await phone.page.waitForTimeout(250);
   b = await bar(phone.page);
-  assert.deepEqual([b.right, b.left, b.more, b.fadeR, b.fadeL], [false, true, "none", "0", "1"], "at the end: no right cue, left fade");
+  assert.deepEqual([b.right, b.left, b.more, b.prev, b.fadeR, b.fadeL], [false, true, "none", "flex", "0", "1"], "at the end: no right cue, left fade and ‹");
+  const x0 = b.x;
+  await phone.page.click(".angles-prev");
+  await phone.page.waitForFunction((x) => document.querySelector(".angles")!.scrollLeft < x - 1, x0);
+  for (let i = 0; i < 5 && (await bar(phone.page)).left; i++) { await phone.page.click(".angles-prev"); await phone.page.waitForTimeout(400); }
+  await phone.page.waitForTimeout(250);
+  b = await bar(phone.page);
+  assert.deepEqual([b.x <= 1, b.right, b.left, b.prev, b.more], [true, true, false, "none", "flex"], "‹ scrolls back to the start");
+  // Trackpad or touch scrolling still moves the row (the scrollbar is only hidden).
+  await phone.page.evaluate(() => { document.querySelector(".angles")!.scrollLeft = 60; });
+  await phone.page.waitForFunction(() => document.querySelector(".angles-wrap")!.hasAttribute("data-more-left"));
   assert.ok(await noHScroll(phone.page));
+
+  // Keyboard: a shown ‹ / › is in the Tab order (‹ before the angles, › after), a hidden one is not. When the focused
+  // button hides because the row reached that end, focus moves to the other button.
+  const kb = phone.page;
+  const focused = () => kb.evaluate(() => (document.activeElement as HTMLElement | null)?.className ?? "");
+  const focusAngle = (which: "first" | "last") => kb.evaluate((w) => {
+    const as = document.querySelectorAll<HTMLElement>(".angles a.angle");
+    as[w === "first" ? 0 : as.length - 1].focus({ preventScroll: true });
+  }, which);
+  await kb.evaluate(() => { document.querySelector(".angles")!.scrollLeft = 0; });
+  await kb.waitForFunction(() => !document.querySelector(".angles-wrap")!.hasAttribute("data-more-left"));
+  await focusAngle("first");
+  await kb.keyboard.press("Shift+Tab");
+  assert.notEqual(await focused(), "angles-prev", "a hidden ‹ is not in the Tab order");
+  await kb.evaluate(() => { document.querySelector(".angles")!.scrollLeft = 60; });
+  await kb.waitForFunction(() => document.querySelector(".angles-wrap")!.hasAttribute("data-more-left"));
+  await focusAngle("first");
+  await kb.keyboard.press("Shift+Tab");
+  assert.equal(await focused(), "angles-prev", "Shift+Tab from the first angle reaches a shown ‹");
+  await focusAngle("last");
+  await kb.keyboard.press("Tab");
+  assert.equal(await focused(), "angles-more", "Tab from the last angle reaches a shown ›");
+  for (let i = 0; i < 8 && (await focused()) === "angles-more"; i++) { await kb.keyboard.press("Enter"); await kb.waitForTimeout(400); }
+  b = await bar(kb);
+  assert.deepEqual([b.right, b.more, await focused()], [false, "none", "angles-prev"], "› hid at the end: focus moved to ‹");
+  for (let i = 0; i < 8 && (await focused()) === "angles-prev"; i++) { await kb.keyboard.press("Enter"); await kb.waitForTimeout(400); }
+  b = await bar(kb);
+  assert.deepEqual([b.x <= 1, b.left, b.prev, await focused()], [true, false, "none", "angles-more"], "‹ hid at the start: focus moved to ›");
   assert.deepEqual(phone.errors, []);
   await phone.page.close();
 
   const desk = await open(ok, { viewport: { width: 1440, height: 900 } });
   b = await bar(desk.page);
-  assert.deepEqual([b.end <= 0, b.right, b.left, b.more], [true, false, false, "none"], "every angle fits: no fade, no ›");
+  assert.deepEqual([b.end <= 0, b.right, b.left, b.more, b.prev, b.scrollbar], [true, false, false, "none", "none", "none"], "every angle fits: no fade, no ‹ ›");
   assert.ok(await noHScroll(desk.page));
   await desk.page.close();
 });
+
+// The in-flow status at the right of the box (Enter ↵, Searching…, Loading…) never overlaps the typed text, never passes
+// the box's right edge, and the box never reaches the wordmark or the nav's About link, at phone, tablet and desktop
+// widths (1208 and 1240 sit just above the old in-flow breakpoint, where the centred box used to run under About).
+const LONG_Q = "average weekly earnings of registered nurses in british columbia compared with alberta and ontario since 2015";
+const askGeometry = (page: Page, sel: string) => page.evaluate((sel) => {
+  const r = (e: Element | null) => { if (!e) return null; const b = e.getBoundingClientRect(); return b.width > 0 && getComputedStyle(e).display !== "none" ? { left: b.left, right: b.right } : null; };
+  const about = [...document.querySelectorAll(".topbar nav a")].find((a) => a.textContent!.trim() === "About") ?? null;
+  return { form: r(document.querySelector(".topbar .ask")), q: r(document.getElementById("q")), status: r(document.querySelector(sel)), about: r(about),
+    brand: r(document.querySelector(".topbar .brand")), vw: document.documentElement.clientWidth,
+    text: document.querySelector(sel)?.textContent?.trim() ?? "" };
+}, sel);
+const assertAsk = (g: Awaited<ReturnType<typeof askGeometry>>, what: string) => {
+  assert.ok(g.form && g.q && g.status, `${what}: box, input and status all shown ${JSON.stringify(g)}`);
+  assert.ok(g.status!.right <= g.form!.right + 1, `${what}: the status stays inside the box ${JSON.stringify(g)}`);
+  assert.ok(g.q!.right <= g.status!.left + 1, `${what}: the status never overlaps the typed text ${JSON.stringify(g)}`);
+  if (g.about) assert.ok(g.status!.right + 8 <= g.about.left && g.form!.right + 8 <= g.about.left, `${what}: clear of the About link ${JSON.stringify(g)}`);
+  assert.ok(g.brand && g.brand.right + 8 <= g.form!.left, `${what}: clear of the wordmark ${JSON.stringify(g)}`);
+  // With room on both sides (wide screens) the box is centred on the viewport, so it sits at the same x on every page.
+  if (g.vw >= 1340) assert.ok(Math.abs((g.form!.left + g.form!.right) / 2 - g.vw / 2) <= 1, `${what}: centred on the viewport ${JSON.stringify(g)}`);
+};
+for (const width of [390, 768, 900, 960, 1024, 1208, 1240, 1280, 1440]) {
+  test(`search box at ${width}px: Enter ↵, Searching… and Loading… sit in flow beside the input, inside the box, clear of About`, async (t) => {
+    if (!browser) return t.skip(why);
+    let holdView = false, releaseView = () => {};
+    const { page, holdPlans, errors } = await open(async (s, r) => {
+      if (holdView) await new Promise<void>((res) => { releaseView = res; });
+      await r.fulfill({ json: fakeView(s) }).catch(() => {});
+    }, { viewport: { width, height: 800 } });
+    // Idle: the live region stays mounted but takes no room, so the input reaches the box's right edge.
+    let g = await page.evaluate(() => { const q = document.getElementById("q")!.getBoundingClientRect(), f = document.querySelector(".topbar .ask")!.getBoundingClientRect(),
+      s = document.querySelector(".ask-status")!; return { gap: f.right - q.right, w: s.getBoundingClientRect().width, live: s.getAttribute("aria-live"), shown: getComputedStyle(s).display }; });
+    assert.ok(g.gap <= 1 && g.w === 0 && g.live === "polite" && g.shown !== "none", `idle status collapsed but mounted ${JSON.stringify(g)}`);
+    for (const query of ["rent", LONG_Q]) {
+      await page.fill("#q", query); // typing: Enter ↵ (the plan waits 750 ms)
+      assertAsk(await askGeometry(page, ".ask-hint"), `${width}px Enter ↵ "${query.slice(0, 12)}"`);
+      const release = holdPlans();
+      await page.press("#q", "Enter");
+      await page.waitForFunction(() => document.getElementById("ask-status-text")!.textContent === "Searching…");
+      const s = await askGeometry(page, ".ask-status");
+      assert.equal(s.text, "Searching…");
+      assertAsk(s, `${width}px Searching… "${query.slice(0, 12)}"`);
+      release();
+      await page.waitForFunction(() => !document.body.classList.contains("loading"));
+    }
+    // Loading…: an angle switch with the long query still in the box.
+    holdView = true;
+    await page.click('.angles a[data-angle-idx="1"]');
+    await page.waitForFunction(() => document.getElementById("ask-status-text")!.textContent === "Loading…");
+    const l = await askGeometry(page, ".ask-status");
+    assert.equal(l.text, "Loading…");
+    assertAsk(l, `${width}px Loading…`);
+    holdView = false;
+    releaseView();
+    await page.waitForFunction(() => !document.body.classList.contains("loading"));
+    assert.ok(await noHScroll(page), "no page overflow");
+    assert.deepEqual(errors, []);
+    await page.close();
+  });
+}
 
 test("Back or Forward before the debounce fires drops the typed plan and its Enter ↵ hint", async (t) => {
   if (!browser) return t.skip(why);

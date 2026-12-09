@@ -15,7 +15,7 @@ import { heuristicIntent, llmIntent, readModelTime, type Intent } from "./intent
 import { bindSelection, buildSpec, checkAsk, describeSelection, freshSiblings, hardIssue, headlineSelection, heuristicSelect, needsModelWhy, relaxSelection, repairAsk,
   secondCallWhy, selectionFromSpec, selectMembers, specFromCoordinate, type MemberContext, type Selection } from "./members.ts";
 import { hasOpenAi, llmErrorCode, totalUsage, type LlmUsage } from "./openai.ts";
-import { pickAndBind, promote, TIER_TEXT, type Bind } from "./picker.ts";
+import { pickAndBind, promote, TIER_TEXT, topicRelevant, type Bind } from "./picker.ts";
 import { tokens } from "./text.ts";
 import type { Coord } from "./memindex.ts";
 import type { Gazetteer } from "./places.ts";
@@ -37,6 +37,8 @@ const VERIFY_BUDGET_MS = () => Number(process.env.STATCAN_VERIFY_BUDGET_MS) || 2
 /** U2C: extra current tables tried when only an old view was found. */
 const FRESH_EXTRA = 2;
 const ALT_CANDIDATES = 8;
+/** A lone verified alternative is shown as the answer only when it ranks in the retrieval top N (and shares the topic). */
+export const LONE_TOP_N = 3;
 /** U2E: below this best coverage in the top K, the reading is weak and one LLM query rewrite runs (STATCAN_WEAK_REWRITE=0 turns it off). */
 const WEAK_COV = () => Number(process.env.STATCAN_WEAK_COV ?? 0.5);
 
@@ -482,6 +484,11 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
       if (performance.now() > deadline) { step("verify", "retry budget spent", "rule"); break; }
       if (vfail && views - vfailAt >= VERIFY_RETRIES()) { step("verify", `retry cap reached (${VERIFY_RETRIES()})`, "rule"); break; }
       const pid = queue[i];
+      // A table the pick did not choose becomes the answer only when it shares the query's topic.
+      if (pid !== pick.primary && !topicRelevant(cat.byPid.get(pid), q, intent)) {
+        guard(pid, "topic", ["off topic: no content word shared with the query; not tried as the answer"]);
+        continue;
+      }
       const cube = await cubeOf(pid);
       if (!cube) continue;
       tried.push(pid);
@@ -572,8 +579,14 @@ export async function searchPlan(backend: SearchBackend, input: string, opts: En
     // Never a dead end when verified views exist: one clean verified view is shown; otherwise the user picks.
     await gather(ALT_MIN_WAIT_MS(), true);
     if (action === "chart" && kept.length === 1 && kept[0].clean && kept[0].verdict === "good") {
-      step("alternatives", `${kept[0].pid}: the only verified view; shown`, "rule");
-      return done("ok", kept[0].spec, [], undefined, kept[0].view, []);
+      // Shown as the answer only when it is a top-3 retrieval result and shares the query's topic; else listed below.
+      const top = slate.slice(0, LONE_TOP_N).includes(kept[0].pid);
+      const rel = topicRelevant(cat.byPid.get(kept[0].pid), q, intent);
+      if (top && rel) {
+        step("alternatives", `${kept[0].pid}: the only verified view; shown`, "rule");
+        return done("ok", kept[0].spec, [], undefined, kept[0].view, []);
+      }
+      step("alternatives", `${kept[0].pid}: the only verified view, not shown as the answer (${top ? "" : `not in the top ${LONE_TOP_N}`}${!top && !rel ? "; " : ""}${rel ? "" : "off topic"})`, "rule");
     }
     const why = action === "refuse" ? (pick.reason?.trim() || "No Statistics Canada table publishes exactly this measure.")
       : action === "clarify" ? (pick.reason?.trim() || "This could mean several different tables.")
