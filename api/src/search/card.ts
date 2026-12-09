@@ -5,7 +5,8 @@
  * Python semantics kept on purpose: Unicode \b and \s, str.strip whitespace, code-point lengths, NFD + ASCII fold.
  * Parity with card.py is checked by tools/card_parity.ts (character for character).
  */
-import { openSync, readSync, fstatSync, closeSync, readFileSync } from "node:fs";
+import { openSync, readSync, fstatSync, closeSync } from "node:fs";
+import { isGzip, readMaybeGz, readTextMaybeGz } from "./gz.ts";
 import { cleanCard } from "./enrich.ts";
 import { coordRowOk } from "./artifacts.ts";
 
@@ -167,29 +168,44 @@ export function staticFields(t: EnrichedTable): string[] {
   ];
 }
 
-/** Card builder over enriched_tables.jsonl + coord_index.tsv. Coordinate rows are read per table on demand. */
+/** Byte source of the coord index: the plain file on disk (fd), or a gunzipped .gz held in memory. */
+interface CoordSource { size: number; read(b: Buffer, off: number, len: number, pos: number): number; close(): void }
+
+function coordSource(path: string): CoordSource {
+  const fd = openSync(path, "r");
+  const magic = Buffer.alloc(2);
+  const n = readSync(fd, magic, 0, 2, 0);
+  if (!isGzip(path, magic.subarray(0, n))) {
+    return { size: fstatSync(fd).size, read: (b, off, len, pos) => readSync(fd, b, off, len, pos), close: () => closeSync(fd) };
+  }
+  closeSync(fd);
+  const mem = readMaybeGz(path); // throws on a corrupt gzip; getCardBuilder catches it
+  return { size: mem.length, read: (b, off, len, pos) => mem.copy(b, off, pos, Math.min(pos + len, mem.length)), close: () => {} };
+}
+
+/** Card builder over enriched_tables.jsonl + coord_index.tsv (plain or .gz). Coordinate rows are decoded per table on demand. */
 export class CardBuilder {
   readonly tables = new Map<string, EnrichedTable>();
   private readonly ranges = new Map<string, [number, number]>();
-  private readonly fd?: number;
+  private readonly src?: CoordSource;
   private readonly coordCache = new Map<string, CardCoord[]>();
   private readonly staticCache = new Map<string, string[]>();
 
   constructor(enrichedPath: string, coordPath?: string) {
-    for (const l of readFileSync(enrichedPath, "utf8").split("\n")) {
+    for (const l of readTextMaybeGz(enrichedPath).split("\n")) {
       if (!l.trim()) continue;
       let t: EnrichedTable | undefined;
       try { t = cleanCard(JSON.parse(l)); } catch { continue; } // a bad line drops one table, not the builder
       if (t) this.tables.set(t.pid, t);
     }
     if (!coordPath) return;
-    // Byte ranges per pid (the TSV is grouped by pid). The file stays on disk; rows are decoded per table.
-    this.fd = openSync(coordPath, "r");
-    const size = fstatSync(this.fd).size;
+    // Byte ranges per pid (the TSV is grouped by pid). A plain file stays on disk; rows are decoded per table.
+    const src = this.src = coordSource(coordPath);
+    const size = src.size;
     const buf = Buffer.allocUnsafe(1 << 22);
     let pos = 0, carry = 0, cur = "", curStart = 0, lineStart = 0;
     while (pos < size) {
-      const n = readSync(this.fd, buf, carry, buf.length - carry, pos);
+      const n = src.read(buf, carry, buf.length - carry, pos);
       if (n <= 0) break;
       const end = carry + n;
       let s = 0;
@@ -216,9 +232,9 @@ export class CardBuilder {
     if (c) return c;
     c = [];
     const r = this.ranges.get(pid);
-    if (r && this.fd !== undefined && this.tables.has(pid)) {
+    if (r && this.src && this.tables.has(pid)) {
       const b = Buffer.allocUnsafe(r[1] - r[0]);
-      readSync(this.fd, b, 0, b.length, r[0]);
+      this.src.read(b, 0, b.length, r[0]);
       for (const line of b.toString("utf8").split("\n")) {
         if (!line) continue;
         const f = line.split("\t");
@@ -248,7 +264,7 @@ export class CardBuilder {
 
   has(pid: string) { return this.tables.has(pid); }
 
-  close() { if (this.fd !== undefined) closeSync(this.fd); }
+  close() { this.src?.close(); }
 }
 
 let cb: { builder: CardBuilder | undefined } | undefined;

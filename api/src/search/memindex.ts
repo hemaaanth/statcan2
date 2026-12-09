@@ -4,7 +4,7 @@
  * A query is expanded with the engine's acronym and synonym tables, scored over distinct labels, then spread to tables:
  * best member per table x table authority (tier) x 0.5 for discontinued members. $0, local, no network.
  */
-import { readFileSync } from "node:fs";
+import { readTextMaybeGz } from "./gz.ts";
 import { coordRowOk } from "./artifacts.ts";
 import type { TableDoc } from "./backend.ts";
 import { acronym, SYN } from "./intent.ts";
@@ -58,7 +58,7 @@ export class MemberIndex {
     const textIx = new Map<string, number>();
     const dnIx = new Map<string, number>();
     const rowsTmp: number[][] = [];
-    const raw = readFileSync(path, "utf8");
+    const raw = readTextMaybeGz(path);
     let nl = 0;
     for (let i = raw.indexOf("\n"); i >= 0; i = raw.indexOf("\n", i + 1)) nl++;
     const cap = nl + 1;
