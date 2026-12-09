@@ -53,7 +53,7 @@ Git keeps the two large files gzipped. The Docker build gunzips them in its `ref
 
 ```sh
 REPO=/path/to/statcan-checkout           # the git checkout to update
-GEN=/path/to/live/current                # the new gen_* directory written by update.py
+GEN=$(realpath /path/to/live/current)    # resolve once: all four copies come from one gen_* directory
 gzip -9 -n -c "$GEN/enriched_tables.jsonl" > "$REPO/data/ref/search-cards.jsonl.gz"
 gzip -9 -n -c "$GEN/coord_index.tsv"       > "$REPO/data/ref/search-coords.tsv.gz"
 cp "$GEN/acronyms.json"                         "$REPO/data/ref/search-acronyms.json"
